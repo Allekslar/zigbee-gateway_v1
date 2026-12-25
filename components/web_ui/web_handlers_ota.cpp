@@ -3,6 +3,9 @@
 
 #include "web_routes.hpp"
 
+#include "capability.hpp"
+#include "web_route_auth_dispatch.hpp"
+
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -426,13 +429,13 @@ bool register_ota_routes(void* server_handle, WebRouteContext* context) noexcept
     ota_result_uri.user_ctx = context;
 
     const httpd_handle_t handle = static_cast<httpd_handle_t>(server_handle);
-    if (httpd_register_uri_handler(handle, &ota_get_uri) != ESP_OK) {
+    if (!register_profile_scoped_uri_handler(handle, ota_get_uri, service::Capability::kReadStatus)) {
         return false;
     }
-    if (httpd_register_uri_handler(handle, &ota_post_uri) != ESP_OK) {
+    if (!register_profile_scoped_uri_handler(handle, ota_post_uri, service::Capability::kFirmwareAdmin)) {
         return false;
     }
-    if (httpd_register_uri_handler(handle, &ota_result_uri) != ESP_OK) {
+    if (!register_profile_scoped_uri_handler(handle, ota_result_uri, service::Capability::kReadStatus)) {
         return false;
     }
 

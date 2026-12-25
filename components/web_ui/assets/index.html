@@ -6,11 +6,20 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Zigbee Gateway</title>
-    <link rel="stylesheet" href="style.css?v=20260328-1" />
+    <link rel="stylesheet" href="style.css?v=__ASSET_VERSION__" />
   </head>
   <body>
     <div id="toast-message" class="toast-message" aria-live="polite" hidden></div>
-    <main class="page">
+    <div id="login-gate" class="login-gate" hidden>
+      <form id="login-form" class="login-card" autocomplete="off">
+        <h1>Zigbee Gateway</h1>
+        <p id="login-message" class="login-message">Sign in to continue.</p>
+        <label for="login-password">Administrator password</label>
+        <input id="login-password" type="password" autocomplete="current-password" required />
+        <button id="login-submit" type="submit">Sign in</button>
+      </form>
+    </div>
+    <main class="page" id="app-root" hidden>
       <header class="page-header">
         <div>
           <h1>Zigbee Gateway</h1>
@@ -221,6 +230,6 @@
         </div>
       </section>
     </main>
-    <script src="app.js?v=20260328-1"></script>
+    <script src="app.js?v=__ASSET_VERSION__"></script>
   </body>
 </html>

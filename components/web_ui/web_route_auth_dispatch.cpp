@@ -3,6 +3,21 @@
 
 #include "web_route_auth_dispatch.hpp"
 
+#include <inttypes.h>
+
+#ifdef ESP_PLATFORM
+#include "esp_log.h"
+#include "log_tags.h"
+// Route registration failures are silent by nature -- httpd just returns
+// an error code at boot and the server refuses to start, with nothing to
+// say which route was responsible. These logs earned their keep once
+// already, isolating an inverted return-value check in the legacy
+// registration call sites.
+#define ZGW_ROUTE_LOGE(...) ESP_LOGE(LOG_TAG_WEB_SERVER, __VA_ARGS__)
+#else
+#define ZGW_ROUTE_LOGE(...) ((void)0)
+#endif
+
 #include <algorithm>
 #include <iterator>
 
@@ -57,6 +72,7 @@ bool register_authenticated_uri_handler_v1(
         return false;
     }
     if (g_binding_count >= kMaxAuthenticatedRoutes) {
+        ZGW_ROUTE_LOGE("binding table full at uri=%s", uri_def.uri != nullptr ? uri_def.uri : "?");
         return false;
     }
 
@@ -70,7 +86,29 @@ bool register_authenticated_uri_handler_v1(
     wrapped.handler = &authenticated_dispatch_trampoline;
     wrapped.user_ctx = &binding;
 
-    return httpd_register_uri_handler(static_cast<httpd_handle_t>(server_handle), &wrapped) == ESP_OK;
+    const esp_err_t err = httpd_register_uri_handler(static_cast<httpd_handle_t>(server_handle), &wrapped);
+    if (err != ESP_OK) {
+        ZGW_ROUTE_LOGE(
+            "httpd_register_uri_handler failed uri=%s count=%" PRIu32,
+            uri_def.uri != nullptr ? uri_def.uri : "?", g_binding_count);
+    }
+    return err == ESP_OK;
+}
+
+bool register_profile_scoped_uri_handler(
+    void* server_handle, const httpd_uri_t& uri_def, service::Capability required) noexcept {
+#if defined(CONFIG_ZGW_PRODUCTION_PROFILE) && CONFIG_ZGW_PRODUCTION_PROFILE
+    const bool ok = register_authenticated_uri_handler_v1(server_handle, uri_def, required);
+    if (!ok) {
+        ZGW_ROUTE_LOGE(
+            "legacy route registration failed uri=%s bindings=%" PRIu32 "/%" PRIu32,
+            uri_def.uri != nullptr ? uri_def.uri : "?", g_binding_count, kMaxAuthenticatedRoutes);
+    }
+    return ok;
+#else
+    (void)required;
+    return httpd_register_uri_handler(static_cast<httpd_handle_t>(server_handle), &uri_def) == ESP_OK;
+#endif
 }
 
 void reset_authenticated_route_bindings_for_test() noexcept {

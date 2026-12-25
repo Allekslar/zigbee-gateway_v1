@@ -16,7 +16,7 @@ using service::SessionStoreState;
 void test_build_session_cookie_header_has_the_exact_plan_named_attributes() {
     char out[256]{};
     assert(service::build_session_cookie_header("abc123", out, sizeof(out)));
-    assert(std::strcmp(out, "zgw_session=abc123; Secure; HttpOnly; SameSite=Strict; Path=/api/v1") == 0);
+    assert(std::strcmp(out, "zgw_session=abc123; Secure; HttpOnly; SameSite=Strict; Path=/api") == 0);
 }
 
 void test_build_session_cookie_header_rejects_null_or_empty_id() {
@@ -33,7 +33,7 @@ void test_build_session_cookie_header_rejects_undersized_buffer() {
 void test_build_session_cookie_clear_header_expires_immediately() {
     char out[256]{};
     assert(service::build_session_cookie_clear_header(out, sizeof(out)));
-    assert(std::strcmp(out, "zgw_session=; Secure; HttpOnly; SameSite=Strict; Path=/api/v1; Max-Age=0") == 0);
+    assert(std::strcmp(out, "zgw_session=; Secure; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0") == 0);
 }
 
 void test_build_session_cookie_clear_header_rejects_undersized_buffer() {

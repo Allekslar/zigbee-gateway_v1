@@ -33,7 +33,30 @@ namespace web_ui {
 //
 // Fixed-capacity by design (no malloc/new) -- registration happens once,
 // at boot, for a small, known-in-advance route count.
-inline constexpr uint32_t kMaxAuthenticatedRoutes = 24U;
+// 24 covered the v1 routes alone. The legacy /api/* surface is now
+// registered through the same wrapper in production (19 more), so this
+// must clear the combined total with headroom, in step with
+// web_server.cpp's own max_uri_handlers.
+inline constexpr uint32_t kMaxAuthenticatedRoutes = 48U;
+
+// Profile-aware registration for the legacy /api/* surface.
+//
+// Those routes predate this stage's authentication work and were
+// registered with a bare httpd_register_uri_handler(), i.e. with NO
+// authentication at all -- on the production HTTPS listener as much as in
+// development. Real hardware confirmed the consequence: GET /api/devices,
+// /api/network and /api/config each returned live gateway data with no
+// session cookie present, and the bundled Web UI talks exclusively to
+// this surface, so every session/CSRF/capability control this stage built
+// was bypassed by the interface the device itself serves.
+//
+// Production therefore routes them through the same wrapper the v1 routes
+// use. Development keeps the bare registration: it serves plain HTTP,
+// where v1 sessions are meaningless anyway (their cookie requires the
+// Secure attribute), and gating a plain-HTTP dev listener on a cookie
+// that cannot be set would simply make development unusable.
+bool register_profile_scoped_uri_handler(
+    void* server_handle, const httpd_uri_t& uri_def, service::Capability required) noexcept;
 
 // Registers `uri_def` (its own .handler/.user_ctx are the REAL handler
 // and WebRouteContext*, exactly as every existing v1 registration already

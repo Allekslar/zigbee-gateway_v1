@@ -33,6 +33,13 @@ public:
         bridge.handle_transport_subscribe_failure();
     }
 
+    static void set_publish_ok(MqttBridge& bridge, const bool ok) noexcept { bridge.host_publish_ok_ = ok; }
+    static uint32_t publish_count(const MqttBridge& bridge) noexcept { return bridge.host_publish_count_; }
+    static void command_power(MqttBridge& bridge, const uint16_t short_addr, const bool on) noexcept {
+        bridge.sync_device_state(short_addr, on);
+    }
+    static void publish_discovery(MqttBridge& bridge) noexcept { bridge.publish_homeassistant_discovery(); }
+
     // Test-only seam: sync_snapshot()/sync_device_state() gate v1
     // publishing on a resolved gateway_id_hex_, normally populated from
     // ServiceRuntimeApi::gateway_id() via ensure_gateway_id_hex() (called

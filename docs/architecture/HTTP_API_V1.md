@@ -335,6 +335,16 @@ on re-poll, null-req/user_ctx).
 
 ### 4.1 Legacy read-alias deprecation metadata and legacy-mutation `410 Gone`
 
+> **Security note added after the fact.** Until this deferral is resolved,
+> the legacy `/api/*` surface is not merely un-versioned -- it was, until
+> Stage S6 Section 2.19, registered with no authentication at all on the
+> production listener, while the bundled Web UI used exclusively that
+> surface. That was a full control-plane bypass, and it went unnoticed
+> partly because this deferral was filed as an API-versioning item with no
+> mention of its authorization consequence. The routes are now wrapped;
+> the deferral below concerns only the `410 Gone`/deprecation-metadata
+> contract. See `docs/security/CONTROL_PLANE_SECURITY.md` Section 2.19.
+
 Plan #7 (legacy `/api/...` reads proxy v1 with deprecation metadata) and
 #8 (legacy mutations return `410 legacy_mutation_disabled` in production)
 are not implemented. Per FD-19 and plan #29, S4 does not touch the

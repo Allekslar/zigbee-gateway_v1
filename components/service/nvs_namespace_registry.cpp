@@ -233,7 +233,7 @@ const std::array<NvsNamespaceEntry, kNvsNamespaceCount> kRegistry = {{
         "zgw_legacy_tombstone",
         "Legacy migration/quarantine/tombstone state. FD-21 names this category explicitly, but no "
         "NVS-persisted data exists yet: S4's one-time MQTT/HA legacy-discovery tombstone sweep tracks its "
-        "flag in RAM only (mqtt_bridge.cpp `legacy_discovery_tombstoned_`, reset every reboot); plan #6/#7's "
+        "flag in RAM only (mqtt_bridge.cpp `cached_discovery_`, reset every reboot); plan #6/#7's "
         "eFuse quarantine state remains BLOCKED_SECURITY_PROVISIONING. Reserved so a future persisted marker "
         "has a pre-classified home instead of landing ad hoc in the legacy namespace.",
         NvsResetClassification::kEraseOnFactoryReset,
