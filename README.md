@@ -396,7 +396,7 @@ OTA HIL notes:
 - If the gateway is already running the target version, rerunning the same OTA package is not a meaningful success validation.
 - The artifact host must be reachable from the gateway over HTTPS from the same LAN; validating the URL in a desktop browser alone is not sufficient.
 - The server certificate must match the exact OTA host used by the device, including the IP or hostname in SAN.
-- `run_gateway_ota_hil_smoke.sh` validates the direct firmware URL path.
+- `run_gateway_ota_hil_smoke.sh` validates the direct firmware URL path; it needs a lab build with `CONFIG_ZGW_OTA_ALLOW_HTTP_URLS_FOR_TESTING=y`, other builds require a signed manifest.
 - `run_gateway_ota_staging_hil.sh` validates the signed packaged manifest path and is the preferred release-signoff flow.
 - Full OTA HIL setup details, including local HTTPS hosting, are documented in [test/hil/README.md](test/hil/README.md).
 

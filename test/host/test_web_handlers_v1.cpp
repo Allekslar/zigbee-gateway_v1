@@ -74,6 +74,11 @@ extern "C" esp_err_t httpd_resp_send_chunk(httpd_req_t* req, const char* buf, ss
     return ESP_OK;
 }
 
+extern "C" bool hal_ota_platform_verify_manifest_signature(
+    const char*, size_t, const char*, const char*, const char* signature_hex) {
+    return std::strcmp(signature_hex, "900d") == 0;
+}
+
 extern "C" esp_err_t httpd_resp_set_hdr(httpd_req_t* req, const char* field, const char* value) {
     (void)req;
     (void)field;
@@ -350,7 +355,9 @@ int main() {
     assert(g_last_response.find("\"error\":\"invalid_request\"") != std::string::npos);
 
     clear_http_capture();
-    set_request_body(&req, "{\"url\":\"https://example.invalid/fw.bin\"}");
+    set_request_body(&req, "{\"url\":\"https://example.invalid/fw.bin\","
+        "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"signature_algo\":\"ecdsa-p256-sha256\","
+        "\"signature_key_id\":\"ota-release-v1\",\"signature\":\"900d\"}");
     assert(web_ui::ota_operations_post_handler_v1(&req) == ESP_OK);
     assert(g_last_status == "202 Accepted");
     assert(g_last_response.find("\"schema_version\":1") != std::string::npos);
@@ -412,6 +419,10 @@ int main() {
     service::OtaStartRequest ota_request{};
     ota_request.request_id = ota_request_id;
     std::snprintf(ota_request.manifest.url.data(), ota_request.manifest.url.size(), "https://example.invalid/fw.bin");
+    std::strncpy(ota_request.manifest.sha256.data(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", ota_request.manifest.sha256.size() - 1U);
+    std::strncpy(ota_request.manifest.signature_algo.data(), "ecdsa-p256-sha256", ota_request.manifest.signature_algo.size() - 1U);
+    std::strncpy(ota_request.manifest.signature_key_id.data(), "ota-release-v1", ota_request.manifest.signature_key_id.size() - 1U);
+    std::strncpy(ota_request.manifest.signature.data(), "900d", ota_request.manifest.signature.size() - 1U);
     (void)runtime.post_ota_start(ota_request);
     char ota_op_uri[48] = {};
     std::snprintf(ota_op_uri, sizeof(ota_op_uri), "/api/v1/operations/%u", ota_request_id);

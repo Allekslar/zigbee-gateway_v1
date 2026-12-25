@@ -41,6 +41,7 @@ typedef struct {
     const char* url;
     const char* expected_version;
     const char* expected_project_name;
+    const char* expected_sha256_hex;  // of the image file; NULL skips the check
     uint32_t timeout_ms;
     bool allow_plain_http;
     hal_ota_tls_trust_mode_t tls_trust_mode;

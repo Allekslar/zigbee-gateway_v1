@@ -206,12 +206,8 @@
         <form id="ota-form">
           <div class="form-grid">
             <label>
-              Firmware URL
-              <input id="ota-url" name="url" type="url" maxlength="191" placeholder="https://example.com/gateway.bin" required />
-            </label>
-            <label>
-              Target Version
-              <input id="ota-target-input" name="target_version" type="text" maxlength="31" placeholder="optional" />
+              Signed update manifest (ota-manifest.json)
+              <input id="ota-manifest" type="file" accept=".json,application/json" required />
             </label>
           </div>
           <div class="actions">

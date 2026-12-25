@@ -455,6 +455,13 @@ bool OtaManager::process_request(ServiceRuntime& runtime, const OtaStartRequest&
         return false;
     }
 
+    // The download needs the memory. While offline the AP is the only way in,
+    // and the update could not start anyway.
+    ServiceRuntime::CoreReadModel core_snapshot{};
+    if (runtime.capture_core_read_model(&core_snapshot) && core_snapshot.network_connected) {
+        runtime.connectivity_manager_.close_unused_provisioning_ap();
+    }
+
     hal_ota_https_result_t hal_result{};
     ProgressContext progress_context{};
     progress_context.manager = this;

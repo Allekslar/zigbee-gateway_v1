@@ -42,6 +42,7 @@ bool build_ota_transport_request(const OtaStartRequest& request, hal_ota_https_r
     out->url = request.manifest.url.data();
     out->expected_version = request.manifest.version[0] != '\0' ? request.manifest.version.data() : nullptr;
     out->expected_project_name = request.manifest.project[0] != '\0' ? request.manifest.project.data() : nullptr;
+    out->expected_sha256_hex = request.manifest.sha256[0] != '\0' ? request.manifest.sha256.data() : nullptr;
     out->timeout_ms = 15000U;
     out->allow_plain_http = (CONFIG_ZGW_OTA_ALLOW_HTTP_URLS_FOR_TESTING != 0);
 

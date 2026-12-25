@@ -29,6 +29,9 @@ public:
     bool ensure_wifi_mode_for_scan() noexcept;
     bool ensure_wifi_mode_for_sta_connect() noexcept;
     bool start_provisioning_ap(const char* ssid, const char* password) noexcept;
+    // Frees the AP's memory early. Any task; only call while connected. Does
+    // nothing if a client is joined.
+    void close_unused_provisioning_ap() noexcept;
 
     bool ensure_zigbee_started(ServiceRuntime& runtime) noexcept;
     bool zigbee_started() const noexcept;
