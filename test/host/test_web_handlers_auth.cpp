@@ -288,6 +288,8 @@ int main() {
         req.mock_cookie_header = nullptr;
         assert(session_get->handler(&req) == ESP_OK);
         assert(g_last_status == "401 Unauthorized");
+        const std::string* gateway_origin = find_response_header("X-Gateway-Origin");
+        assert(gateway_origin != nullptr && *gateway_origin == context.expected_origin);
 
         // With the real session cookie -> allowed, real handler runs.
         const std::string cookie_header = "zgw_session=" + session_id_hex;

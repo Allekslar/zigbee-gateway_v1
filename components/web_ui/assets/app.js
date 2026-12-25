@@ -136,10 +136,12 @@
   // hands out alongside the session cookie.
   let csrfToken = "";
   let sessionActive = false;
+  let gatewayOrigin = ""; // the one address the gateway accepts commands from
 
   // Sessions end while the page is open (timeout, device restart), and signing
   // in from another tab replaces the CSRF token.
   async function requestJson(url, options) {
+    const sentToken = csrfToken; // another request may refresh it meanwhile
     try {
       return await sendJson(url, options);
     } catch (error) {
@@ -152,8 +154,8 @@
       if (error && error.message === "csrf_or_origin_invalid") {
         const session = await sendJson("/api/v1/auth/session");
         const token = String(withDefault(session && session.csrf_token, ""));
-        if (token === csrfToken) {
-          throw new Error("request refused: open the gateway by its .local name, not by IP address");
+        if (token === sentToken) {
+          throw new Error("this address is read-only, open " + (gatewayOrigin || "the gateway by its .local name"));
         }
         csrfToken = token;
         return await sendJson(url, options);
@@ -223,6 +225,7 @@
     }
 
     if (!response.ok) {
+      gatewayOrigin = response.headers.get("X-Gateway-Origin") || gatewayOrigin;
       const reason = payload && payload.error ? payload.error : "request_failed";
       const error = new Error(reason);
       error.status = response.status;
@@ -1222,6 +1225,8 @@
   const loginPassword = byId("login-password");
   const loginSubmit = byId("login-submit");
   const loginMessage = byId("login-message");
+  const addressWarning = byId("address-warning");
+  const addressLink = byId("address-link");
   const appRoot = byId("app-root");
   const logoutBtn = byId("logout-btn");
   let appStarted = false;
@@ -1232,6 +1237,11 @@
     if (loginMessage) {
       loginMessage.textContent = message;
       loginMessage.classList.toggle("error", Boolean(isError));
+    }
+    if (addressWarning && addressLink) {
+      addressLink.textContent = gatewayOrigin;
+      addressLink.setAttribute("href", gatewayOrigin);
+      addressWarning.hidden = !gatewayOrigin || window.location.origin === gatewayOrigin;
     }
     if (loginGate) {
       loginGate.hidden = false;

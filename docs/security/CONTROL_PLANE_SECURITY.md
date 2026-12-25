@@ -1974,6 +1974,13 @@ quiet minutes clears the count.
 The Web UI shows the waiting time and has a "Sign out" button, which revokes the
 session on the device.
 
+Commands are accepted only from a page opened by the gateway's `.local` name
+(the `Origin` check, plan #15). By IP address one can sign in and view data, but
+not sign out or change anything. Requests refused by the session, CSRF or
+`Origin` check therefore carry the
+right address in `X-Gateway-Origin`, and the sign-in page shows a warning with a
+link when it was opened at another one.
+
 Not limited: `auth/password` (needs a session) and `provisioning/enroll`
 (needs the device's proof of possession, whose length the code does not
 enforce, and only while commissioning is active).
