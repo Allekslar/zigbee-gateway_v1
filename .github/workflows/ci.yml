@@ -498,7 +498,8 @@ jobs:
   static-analysis:
     name: Static Analysis (clang-tidy + cppcheck)
     if: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-latest
+    # Pinned: newer cppcheck releases add style checks that fail untouched code.
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
