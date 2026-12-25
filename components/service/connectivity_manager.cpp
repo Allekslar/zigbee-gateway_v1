@@ -31,6 +31,10 @@ constexpr uint32_t kServiceZigbeePrimaryChannelMask = (1UL << 13);
 constexpr uint8_t kServiceZigbeeMaxChildren = 16U;
 // Retries never stop: the router may come back hours after the gateway did.
 constexpr uint32_t kAutoconnectDelayMaxMs = 60000U;
+// Once connected, a phone gets this long to rejoin the AP (it moves to the
+// router's channel) and to show the result.
+constexpr uint32_t kProvisioningApIdleCloseMs = 60000U;
+constexpr uint32_t kProvisioningApCheckIntervalMs = 5000U;
 
 bool is_deadline_reached(uint32_t now_ms, uint32_t deadline_ms) noexcept {
     return static_cast<int32_t>(now_ms - deadline_ms) >= 0;
@@ -81,7 +85,13 @@ bool ConnectivityManager::start_provisioning_ap(const char* ssid, const char* pa
     if (ssid == nullptr || password == nullptr || ssid[0] == '\0') {
         return false;
     }
-    return hal_wifi_start_ap(ssid, password) == HAL_WIFI_STATUS_OK;
+    // Set first: a retry on the runtime task must not close the AP just opened.
+    provisioning_ap_open_.store(true, std::memory_order_release);
+    if (hal_wifi_start_ap(ssid, password) != HAL_WIFI_STATUS_OK) {
+        provisioning_ap_open_.store(false, std::memory_order_release);
+        return false;
+    }
+    return true;
 }
 
 ConnectivityAutoconnectResult ConnectivityManager::autoconnect_at_boot(ServiceRuntime& runtime) noexcept {
@@ -140,12 +150,11 @@ ConnectivityAutoconnectResult ConnectivityManager::autoconnect(
 
 bool ConnectivityManager::start_connect(
     const char* ssid, const char* password, const bool wait_for_result) noexcept {
-    // Do not cut off somebody who is using the provisioning AP.
-    hal_wifi_mode_t mode = HAL_WIFI_MODE_NULL;
-    if (hal_wifi_get_mode(&mode) != HAL_WIFI_STATUS_OK) {
-        return false;
-    }
-    if (mode == HAL_WIFI_MODE_AP || mode == HAL_WIFI_MODE_APSTA) {
+    // The provisioning AP stays open between attempts: it is the only way in
+    // when the saved network no longer exists.
+    const bool keep_ap = provisioning_ap_open_.load(std::memory_order_acquire);
+    if (keep_ap) {
+        // Do not cut off somebody who is using it: an attempt changes channels.
         size_t ap_client_count = 0U;
         if (hal_wifi_get_ap_client_count(&ap_client_count) != HAL_WIFI_STATUS_OK || ap_client_count > 0U) {
             CM_LOGI("Auto-connect deferred: provisioning AP in use");
@@ -153,8 +162,9 @@ bool ConnectivityManager::start_connect(
         }
     }
 
-    // Persisted driver state can otherwise keep the device in APSTA.
-    if (hal_wifi_set_mode(HAL_WIFI_MODE_STA) != HAL_WIFI_STATUS_OK) {
+    // Set explicitly: the driver persists its mode, so after a reboot it can
+    // still be in APSTA.
+    if (hal_wifi_set_mode(keep_ap ? HAL_WIFI_MODE_APSTA : HAL_WIFI_MODE_STA) != HAL_WIFI_STATUS_OK) {
         return false;
     }
 
@@ -232,8 +242,10 @@ void ConnectivityManager::service_autoconnect(
         if (next_autoconnect_attempt_ms_ != 0U || autoconnect_attempt_pending_) {
             clear_autoconnect_backoff(runtime);
         }
+        service_provisioning_ap(now_ms);
         return;
     }
+    ap_close_scheduled_ = false;
     if (next_autoconnect_attempt_ms_ == 0U) {
         // E.g. a connection requested by the user has failed: return to the
         // saved network.
@@ -242,6 +254,29 @@ void ConnectivityManager::service_autoconnect(
     }
     if (is_deadline_reached(now_ms, next_autoconnect_attempt_ms_)) {
         (void)autoconnect(runtime, false);
+    }
+}
+
+void ConnectivityManager::service_provisioning_ap(const uint32_t now_ms) noexcept {
+    if (!provisioning_ap_open_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (ap_close_scheduled_ && !is_deadline_reached(now_ms, next_ap_check_ms_)) {
+        return;
+    }
+    next_ap_check_ms_ = now_ms + kProvisioningApCheckIntervalMs;
+
+    size_t client_count = 0U;
+    const bool in_use = hal_wifi_get_ap_client_count(&client_count) != HAL_WIFI_STATUS_OK || client_count > 0U;
+    if (!ap_close_scheduled_ || in_use) {
+        ap_close_scheduled_ = true;
+        ap_close_at_ms_ = now_ms + kProvisioningApIdleCloseMs;
+        return;
+    }
+    if (is_deadline_reached(now_ms, ap_close_at_ms_) && hal_wifi_stop_ap() == HAL_WIFI_STATUS_OK) {
+        provisioning_ap_open_.store(false, std::memory_order_release);
+        ap_close_scheduled_ = false;
+        CM_LOGI("Provisioning AP closed: connected and no longer in use");
     }
 }
 

@@ -59,6 +59,76 @@ void test_credentials_saved_later() {
     assert(runtime.state().network_connected);
 }
 
+hal_wifi_mode_t wifi_mode() {
+    hal_wifi_mode_t mode = HAL_WIFI_MODE_NULL;
+    assert(hal_wifi_get_mode(&mode) == HAL_WIFI_STATUS_OK);
+    return mode;
+}
+
+// The provisioning AP once closed at the first retry, 15 s after boot.
+void test_provisioning_ap_stays_open_until_connected() {
+    assert(hal_nvs_set_str("wifi_ssid", "Gone_AP") == HAL_NVS_STATUS_OK);
+    core::CoreRegistry registry;
+    service::EffectExecutor effect_executor;
+    service::ServiceRuntime runtime(registry, effect_executor);
+    assert(runtime.initialize_hal_adapter());
+    uint32_t now_ms = 1000U;
+    (void)run_for(runtime, &now_ms, 5000U);
+    // Mode persisted by the driver before a power loss, with no AP running.
+    assert(hal_wifi_set_mode(HAL_WIFI_MODE_APSTA) == HAL_WIFI_STATUS_OK);
+    hal_wifi_simulate_connect_failure(true);
+    assert(runtime.autoconnect_from_saved_credentials() ==
+           service::ServiceRuntime::BootAutoconnectResult::kConnectFailed);
+    assert(wifi_mode() == HAL_WIFI_MODE_STA);
+    assert(runtime.start_provisioning_ap("setup", "password"));
+
+    // Retries go on, the AP stays.
+    assert(run_for(runtime, &now_ms, 600000U) >= 9U);
+    assert(!runtime.state().network_connected);
+    assert(wifi_mode() == HAL_WIFI_MODE_APSTA);
+
+    // The router is back, but nobody using the AP is cut off.
+    hal_wifi_simulate_connect_failure(false);
+    hal_wifi_simulate_ap_client_count(1U);
+    (void)run_for(runtime, &now_ms, 300000U);
+    assert(!runtime.state().network_connected);
+
+    // They connect the gateway themselves and stay on the AP.
+    assert(runtime.post_network_connect(101U, "New_AP", "password", true));
+    (void)run_for(runtime, &now_ms, 300000U);
+    assert(runtime.state().network_connected);
+    assert(wifi_mode() == HAL_WIFI_MODE_APSTA);
+
+    // They leave: closed a minute later, connection untouched.
+    hal_wifi_simulate_ap_client_count(0U);
+    (void)run_for(runtime, &now_ms, 50000U);
+    assert(wifi_mode() == HAL_WIFI_MODE_APSTA);
+    (void)run_for(runtime, &now_ms, 20000U);
+    assert(wifi_mode() == HAL_WIFI_MODE_STA);
+    assert(runtime.state().network_connected);
+}
+
+// The saved network returns by itself: the AP closes without anyone's help.
+void test_provisioning_ap_closes_after_reconnect() {
+    core::CoreRegistry registry;
+    service::EffectExecutor effect_executor;
+    service::ServiceRuntime runtime(registry, effect_executor);
+    assert(runtime.initialize_hal_adapter());
+    uint32_t now_ms = 1000U;
+    (void)run_for(runtime, &now_ms, 5000U);
+    hal_wifi_simulate_connect_failure(true);
+    assert(runtime.autoconnect_from_saved_credentials() ==
+           service::ServiceRuntime::BootAutoconnectResult::kConnectFailed);
+    assert(runtime.start_provisioning_ap("setup", "password"));
+    hal_wifi_simulate_connect_failure(false);
+    (void)run_for(runtime, &now_ms, 20000U);
+    assert(runtime.state().network_connected);
+    assert(wifi_mode() == HAL_WIFI_MODE_APSTA);
+    (void)run_for(runtime, &now_ms, 70000U);
+    assert(wifi_mode() == HAL_WIFI_MODE_STA);
+    assert(runtime.state().network_connected);
+}
+
 }  // namespace
 
 int main() {
@@ -101,5 +171,8 @@ int main() {
     hal_wifi_simulate_connect_failure(false);
     (void)run_for(runtime, &now_ms, 16000U);
     assert(runtime.state().network_connected);
+
+    test_provisioning_ap_stays_open_until_connected();
+    test_provisioning_ap_closes_after_reconnect();
     return 0;
 }
