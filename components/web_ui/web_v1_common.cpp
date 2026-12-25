@@ -51,6 +51,8 @@ const char* api_v1_error_token(ApiV1ErrorCode code) noexcept {
             return "physical_presence_required";
         case ApiV1ErrorCode::kProvisioningNotActive:
             return "provisioning_not_active";
+        case ApiV1ErrorCode::kRateLimited:
+            return "rate_limited";
         default:
             return "internal_error";
     }
@@ -83,6 +85,8 @@ const char* api_v1_error_status(ApiV1ErrorCode code) noexcept {
             return "403 Forbidden";
         case ApiV1ErrorCode::kProvisioningNotActive:
             return "409 Conflict";
+        case ApiV1ErrorCode::kRateLimited:
+            return "429 Too Many Requests";
         default:
             return "503 Service Unavailable";
     }

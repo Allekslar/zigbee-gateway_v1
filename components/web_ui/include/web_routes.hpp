@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "commissioning_window.hpp"
+#include "login_rate_limiter.hpp"
 #include "physical_presence_grant.hpp"
 #include "provisioning_secret_provider.hpp"
 #include "session_store.hpp"
@@ -26,6 +27,8 @@ struct WebRouteContext {
     // read/write. Owned by WebServer (session_store_ member), never null
     // once WebServer::start() has run.
     service::SessionStoreState* sessions{nullptr};
+    // Login attempts per client address (plan #28). Owned by WebServer.
+    service::LoginRateLimiterState* login_limiter{nullptr};
     // This gateway's own origin ("https://<production mDNS host>.local"),
     // built once at WebServer::start() time -- plan #15's same-origin
     // check needs it on every mutation request. Owned by WebServer as a

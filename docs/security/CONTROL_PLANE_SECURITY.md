@@ -1232,9 +1232,8 @@ verification depth is host-test + real-target compile/link, the same bar
 Section 2.7's own #7 sub-slice was originally held to before HIL access
 existed). `GET /api/v1/auth/session` delivers the CSRF token in the JSON
 response body, a real judgment call the plan text does not pin down a
-transport for. No rate limiting on `POST /api/v1/auth/login` yet (plan
-#28, not started) -- a real brute-force exposure until that cluster
-lands. No audit logging of login/logout/denied-authorization events yet
+transport for. Rate limiting of `POST /api/v1/auth/login` was added
+later (Section 2.20). No audit logging of login/logout/denied-authorization events yet
 (plan #30/#31, same not-started cluster) -- `capability_token()` already
 produces the exact action label that work will want.
 
@@ -1949,6 +1948,36 @@ the UI was usable at all and two self-inflicted bugs found along the way:
 
 Evidence: `implementation-evidence/S6-legacy-route-authentication-and-web-ui-login.json`.
 
+### 2.20 Login rate limit and sign-out (plan #28 login part, #29)
+
+`login_rate_limiter.hpp`/`.cpp` limits `POST /api/v1/auth/login` per client
+address: at most `login_attempts_per_minute` failures a minute, and a pause of
+2, 4, 8, 16, 32 and then 60 seconds after consecutive failures. A blocked
+request gets `429 rate_limited` with `Retry-After`, before the password is
+checked, so a correct password is refused as well. A successful login or 15
+quiet minutes clears the count.
+
+- Eight addresses are tracked. When all are in use, a new address takes over the
+  slot that has been quiet longest *and its failure count*, so changing
+  addresses does not reset the pause.
+- The two addresses that logged in most recently have reserved slots that nobody
+  else can take. Without that, one machine using eight addresses could keep the
+  administrator out for as long as it kept trying.
+- Remaining limit: a client without a reserved slot (no login since the last
+  restart, or no longer among the two most recent) can be kept waiting while such an attack runs, and so can one that shares its address
+  with the attacker.
+- IPv6 clients are counted per /64 network. The gateway has no IPv6 address
+  today; before enabling IPv6 this must change for local clients, which all share
+  one /64.
+- The state is in RAM; a restart clears it.
+
+The Web UI shows the waiting time and has a "Sign out" button, which revokes the
+session on the device.
+
+Not limited: `auth/password` (needs a session) and `provisioning/enroll`
+(needs the device's proof of possession, whose length the code does not
+enforce, and only while commissioning is active).
+
 ## 3. What is explicitly deferred
 
 Every other S6 required change remains unimplemented -- these four
@@ -1994,8 +2023,9 @@ and Section 2.18 exercised both against real hardware end to end.
   above (Section 2.16).
 - **Strict request parsing** (#24-#27): the `cJSON`-backed
   `StrictJsonObjectReader`, per-command schema validation, fuzz corpus.
-- **Rate limiting and audit** (#28-#31): the rate limiter itself, the
-  audit ring.
+- **Rate limiting and audit** (#28-#31): login is limited (Section 2.20);
+  the limits for commands, network changes and OTA/RCP, and the audit ring,
+  are not implemented.
 - **MQTT production security** (#32-#37): `hal_mqtt_config_t` trust-mode
   extension, production MQTT TLS/trust Kconfig, broker ACL, credential
   redaction.

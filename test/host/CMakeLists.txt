@@ -73,6 +73,7 @@ set(SERVICE_SOURCES
     ../../components/service/provisioning_secret_provider.cpp
     ../../components/service/commissioning_window.cpp
     ../../components/service/session_store.cpp
+    ../../components/service/login_rate_limiter.cpp
     ../../components/service/session_security_policy.cpp
     ../../components/service/gateway_identity_verification.cpp
     ../../components/service/capability.cpp
@@ -262,6 +263,11 @@ add_executable(test_commissioning_window test_commissioning_window.cpp)
 target_link_libraries(test_commissioning_window PRIVATE service_host)
 zg_apply_component_compile_policy(test_commissioning_window)
 add_test(NAME test_commissioning_window COMMAND test_commissioning_window)
+
+add_executable(test_login_rate_limiter test_login_rate_limiter.cpp)
+target_link_libraries(test_login_rate_limiter PRIVATE service_host)
+zg_apply_component_compile_policy(test_login_rate_limiter)
+add_test(NAME test_login_rate_limiter COMMAND test_login_rate_limiter)
 
 add_executable(test_session_store test_session_store.cpp)
 target_link_libraries(test_session_store PRIVATE service_host)

@@ -21,6 +21,11 @@
 // captured creating a grant over real serial output (see
 // docs/security/CONTROL_PLANE_SECURITY.md Section 2.14).
 
+#ifdef ESP_PLATFORM
+#include <sys/socket.h>
+#include <netinet/in.h>
+#endif
+
 #include "web_routes.hpp"
 
 #include <cstdio>
@@ -108,9 +113,41 @@ int append_capabilities_json(
     return static_cast<int>(offset);
 }
 
+// Identifies the client for rate limiting: an IPv4 address, or the /64 network
+// of an IPv6 address (one host can use any address inside it). Unknown peers
+// share one identity.
+uint64_t login_source(httpd_req_t* req) noexcept {
+#ifdef ESP_PLATFORM
+    sockaddr_storage peer{};
+    socklen_t peer_len = sizeof(peer);
+    if (getpeername(httpd_req_to_sockfd(req), reinterpret_cast<sockaddr*>(&peer), &peer_len) != 0) {
+        return 0U;
+    }
+    if (peer.ss_family == AF_INET) {
+        uint32_t ipv4 = 0U;
+        std::memcpy(&ipv4, &reinterpret_cast<const sockaddr_in*>(&peer)->sin_addr, sizeof(ipv4));
+        return ipv4;
+    }
+    uint8_t ipv6[16]{};
+    std::memcpy(ipv6, &reinterpret_cast<const sockaddr_in6*>(&peer)->sin6_addr, sizeof(ipv6));
+    // The listener is dual-stack, so IPv4 clients appear as ::ffff:a.b.c.d.
+    constexpr uint8_t kMappedPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (std::memcmp(ipv6, kMappedPrefix, sizeof(kMappedPrefix)) == 0) {
+        uint32_t ipv4 = 0U;
+        std::memcpy(&ipv4, ipv6 + sizeof(kMappedPrefix), sizeof(ipv4));
+        return ipv4;
+    }
+    uint64_t network = 0U;
+    std::memcpy(&network, ipv6, sizeof(network));
+    return network;
+#else
+    return req->mock_client_id;
+#endif
+}
+
 esp_err_t auth_login_post_handler_v1(httpd_req_t* req) {
     auto* context = static_cast<WebRouteContext*>(req->user_ctx);
-    if (context == nullptr || context->sessions == nullptr) {
+    if (context == nullptr || context->sessions == nullptr || context->login_limiter == nullptr) {
         return ESP_FAIL;
     }
 
@@ -139,12 +176,27 @@ esp_err_t auth_login_post_handler_v1(httpd_req_t* req) {
         return send_api_v1_error(req, ApiV1ErrorCode::kCapabilityUnavailable);
     }
 
+    // Before the deliberately expensive password check. Applies to correct
+    // passwords too, or the answer would reveal them.
+    const uint64_t source = login_source(req);
+    const uint32_t retry_after_ms =
+        service::login_rate_limiter_retry_after_ms(*context->login_limiter, source, hal_time_now_ms());
+    if (retry_after_ms != 0U) {
+        char retry_after_s[12]{};
+        (void)std::snprintf(
+            retry_after_s, sizeof(retry_after_s), "%u", static_cast<unsigned>((retry_after_ms + 999U) / 1000U));
+        (void)httpd_resp_set_hdr(req, "Retry-After", retry_after_s);
+        return send_api_v1_error(req, ApiV1ErrorCode::kRateLimited);
+    }
+
     // Never distinguishes "wrong password" from "no such account" --
     // there is only ever one account, and plan #23 forbids leaking which
     // check failed.
     if (!service::verify_admin_password(password, record)) {
+        service::login_rate_limiter_on_failure(context->login_limiter, source, hal_time_now_ms());
         return send_api_v1_error(req, ApiV1ErrorCode::kUnauthenticated);
     }
+    service::login_rate_limiter_on_success(context->login_limiter, source);
 
     const uint64_t now_ms = hal_time_now_ms();
     service::SessionRecord new_session{};
@@ -610,7 +662,7 @@ esp_err_t certificates_operations_post_handler_v1(httpd_req_t* req) {
 
 bool register_auth_routes_v1(void* server_handle, WebRouteContext* context) noexcept {
     if (server_handle == nullptr || context == nullptr || context->sessions == nullptr ||
-        context->physical_presence == nullptr || context->commissioning_window == nullptr ||
+        context->login_limiter == nullptr || context->physical_presence == nullptr || context->commissioning_window == nullptr ||
         context->provisioning_secret == nullptr) {
         return false;
     }

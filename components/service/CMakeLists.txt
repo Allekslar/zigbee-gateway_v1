@@ -48,6 +48,7 @@ idf_component_register(
         "provisioning_secret_provider.cpp"
         "commissioning_window.cpp"
         "session_store.cpp"
+        "login_rate_limiter.cpp"
         "session_security_policy.cpp"
         "gateway_identity_verification.cpp"
         "capability.cpp"

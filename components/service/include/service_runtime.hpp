@@ -46,7 +46,6 @@ public:
     static constexpr std::size_t kEventQueueCapacity = 32;
     static constexpr std::size_t kNetworkResultQueueCapacity = OperationResultStore::kNetworkResultQueueCapacity;
     static constexpr std::size_t kNetworkScanMaxRecords = service::kNetworkScanMaxRecords;
-    static constexpr uint8_t kMaxAutoconnectRetries = 5U;
 
     using RuntimeStats = service::RuntimeStats;
     using ConfigWriteRequest = service::ConfigWriteRequest;
@@ -150,6 +149,7 @@ public:
     bool initialize_hal_adapter() noexcept override;
     bool start_provisioning_ap(const char* ssid, const char* password) noexcept override;
     BootAutoconnectResult autoconnect_from_saved_credentials() noexcept override;
+    void post_network_down() noexcept;
     bool has_saved_wifi_credentials() noexcept;
     void mark_wifi_credentials_available() noexcept;
     bool ensure_zigbee_started() noexcept;
@@ -302,6 +302,7 @@ private:
     // Resolved once at construction (see the constructor body) and never
     // reassigned afterward, so no lock is needed for reads.
     common::GatewayId gateway_id_{};
+    std::atomic<bool> network_down_undelivered_{false};
     OperationResultStore operation_result_store_{};
     // Must be declared (and therefore constructed) before
     // read_model_coordinator_, which holds a reference to it.

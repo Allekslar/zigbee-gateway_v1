@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 namespace service {
@@ -17,7 +18,10 @@ enum class ConnectivityAutoconnectResult : uint8_t {
 
 class ConnectivityManager {
 public:
-    ConnectivityAutoconnectResult autoconnect_from_saved_credentials(ServiceRuntime& runtime) noexcept;
+    // Once, from app_main. Everything else runs on the runtime task and does
+    // nothing until this has returned.
+    ConnectivityAutoconnectResult autoconnect_at_boot(ServiceRuntime& runtime) noexcept;
+    void on_network_down(ServiceRuntime& runtime) noexcept;
 
     bool has_saved_wifi_credentials() noexcept;
     void mark_wifi_credentials_available() noexcept;
@@ -29,11 +33,21 @@ public:
     bool ensure_zigbee_started(ServiceRuntime& runtime) noexcept;
     bool zigbee_started() const noexcept;
 
-    bool can_attempt_autoconnect(uint32_t now_ms, uint8_t max_retries) const noexcept;
+    // Call periodically: keeps trying the saved network while disconnected.
+    void service_autoconnect(ServiceRuntime& runtime, uint32_t now_ms, bool network_connected) noexcept;
     void clear_autoconnect_backoff(ServiceRuntime& runtime) noexcept;
 
 private:
-    uint8_t autoconnect_retry_count_{0};
+    // Leaves an attempt time to scan, associate and get an address.
+    static constexpr uint32_t kAutoconnectDelayMinMs = 15000U;
+
+    ConnectivityAutoconnectResult autoconnect(ServiceRuntime& runtime, bool wait_for_result) noexcept;
+    bool start_connect(const char* ssid, const char* password, bool wait_for_result) noexcept;
+    void schedule_autoconnect(ServiceRuntime& runtime) noexcept;
+
+    uint32_t autoconnect_delay_ms_{kAutoconnectDelayMinMs};
+    std::atomic<bool> boot_autoconnect_finished_{false};
+    bool autoconnect_attempt_pending_{false};
     uint32_t next_autoconnect_attempt_ms_{0};
     bool zigbee_started_{false};
     bool zigbee_start_allowed_{false};

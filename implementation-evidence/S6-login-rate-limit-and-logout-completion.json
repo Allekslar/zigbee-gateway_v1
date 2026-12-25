@@ -1,0 +1,15 @@
+{
+  "plan_id": "S6",
+  "stage_id": "S6-login-rate-limit-and-logout",
+  "stage_name": "Login rate limit (plan #28 login part, #29) and Web UI sign-out",
+  "verification": [
+    "test_login_rate_limiter: backoff steps, recovery, brute force from 1 and 200 addresses",
+    "test_web_handlers_auth: 429 with Retry-After, correct password refused while blocked, other client unaffected",
+    "Web UI in Node with a stubbed DOM: sign-out, waiting time, no retry on 429"
+  ],
+  "not_implemented": [
+    "plan #28 limits for commands, network changes, OTA/RCP",
+    "plan #30/#31 audit"
+  ],
+  "details": "docs/security/CONTROL_PLANE_SECURITY.md Section 2.20"
+}

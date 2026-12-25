@@ -55,7 +55,7 @@ route additionally has an operational runbook in
 `docs/security/ADMIN_ENROLLMENT.md`. They share this document's golden
 status/error matrix (Section 3.2), which is where their `401
 unauthenticated` / `403 physical_presence_required` / `409
-provisioning_not_active` / `503 capability_unavailable` tokens resolve to
+provisioning_not_active` / `429 rate_limited` / `503 capability_unavailable` tokens resolve to
 HTTP statuses.
 
 The

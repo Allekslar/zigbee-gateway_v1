@@ -371,8 +371,8 @@ have not been measured on hardware**; every number in Sections 1-8 predates them
 Known and still open: if the very first connection drops mid-way, some retained
 topics of pre-v1 firmware are cleaned up only after the next reboot; certificate rotation allocates 45 KB in one block, more
 than the largest free block measured at idle (32 KB), so on the device it probably
-always answers 503; there is no login throttling or logout; and an open page keeps
-its session from idling out.
+always answers 503; and an open page keeps its session from idling out. (Login
+throttling and sign-out were added afterwards.)
 
 Still to verify on the board: page load times and free heap with dynamic
 buffers, recovery after a broker restart, an OTA download, and a complete

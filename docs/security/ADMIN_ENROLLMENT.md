@@ -157,10 +157,8 @@ first, press second** -- the reverse throws the press away.
 Step 5 does not have to be timed by hand. Because a request without a
 grant fails harmlessly at gate 5 and consumes nothing, a poll loop can
 be started *before* the press and will convert the grant the moment it
-appears. There is no rate limiting on this route today (S6 #28 is not
-started -- see `CONTROL_PLANE_SECURITY.md` Section 3), so polling is
-safe; note that this is also a real brute-force exposure the plan tracks
-separately.
+appears. This route is not rate limited (only login is, see
+`CONTROL_PLANE_SECURITY.md` Section 2.20), so polling is safe.
 
 The loop's own exit condition is worth getting right: a successful
 enrollment closes the window, so the *next* poll returns

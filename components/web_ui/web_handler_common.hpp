@@ -48,6 +48,7 @@ typedef struct {
     const char* mock_cookie_header;   // raw "Cookie:" value, e.g. "zgw_session=<hex>"
     const char* mock_csrf_header;     // raw "X-CSRF-Token:" value
     const char* mock_origin_header;   // raw "Origin:" value
+    uint64_t mock_client_id;          // stands in for the peer address
 } httpd_req_t;
 
 typedef esp_err_t (*httpd_handler_t)(httpd_req_t *r);

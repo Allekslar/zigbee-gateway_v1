@@ -355,6 +355,7 @@ WebServer::WebServer(service::ServiceRuntimeApi& runtime) noexcept
     route_context_.runtime = runtime_;
     route_context_.next_correlation_id = &next_correlation_id_;
     route_context_.sessions = &session_store_;
+    route_context_.login_limiter = &login_limiter_;
     route_context_.expected_origin = expected_origin_;
     route_context_.physical_presence = &physical_presence_;
     route_context_.commissioning_window = &commissioning_window_;
