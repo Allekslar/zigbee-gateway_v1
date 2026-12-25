@@ -34,6 +34,11 @@ body {
   gap: 1rem;
 }
 
+.header-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
 .subtitle {
   margin: 0.25rem 0 0;
   color: var(--muted);

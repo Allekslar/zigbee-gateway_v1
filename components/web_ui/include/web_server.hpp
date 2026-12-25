@@ -34,6 +34,7 @@ private:
     // session_store.hpp) and reached by every v1 handler via
     // route_context_.sessions.
     service::SessionStoreState session_store_{};
+    service::LoginRateLimiterState login_limiter_{};
     // "https://<production mDNS host>.local", built once in start()
     // (plan #9's mDNS host, prefixed with the scheme the production
     // listener actually serves -- see web_server.cpp) -- plan #15's

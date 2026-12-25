@@ -40,6 +40,7 @@ enum class ApiV1ErrorCode : uint8_t {
     // `auth/password`/`provisioning/enroll` (submitted proof-of-
     // possession/current-password did not match).
     kProvisioningNotActive,     // 409
+    kRateLimited,               // 429
 };
 
 const char* api_v1_error_token(ApiV1ErrorCode code) noexcept;

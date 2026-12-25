@@ -146,6 +146,8 @@ int main() {
     context.runtime = &runtime;
     context.next_correlation_id = &next_id;
     context.sessions = &sessions;
+    service::LoginRateLimiterState login_limiter{};
+    context.login_limiter = &login_limiter;
     context.expected_origin = "https://zigbee-gateway-test.local";
     context.physical_presence = &physical_presence;
     context.commissioning_window = &commissioning_window;
@@ -211,6 +213,29 @@ int main() {
         assert(login->handler(&req) == ESP_OK);
         assert(g_last_status == "401 Unauthorized");
         assert(find_response_header("Set-Cookie") == nullptr);
+    }
+
+    // --- Right after a failure even the correct password is refused, with the
+    // time to wait; another client is not affected. ---
+    {
+        const auto attempt = [&](const uint64_t client, const char* body) {
+            httpd_req_t req{};
+            req.user_ctx = login->user_ctx;
+            req.method = HTTP_POST;
+            req.mock_client_id = client;
+            g_request_body = body;
+            req.content_len = static_cast<int>(g_request_body.size());
+            clear_http_capture();
+            assert(login->handler(&req) == ESP_OK);
+            return g_last_status;
+        };
+        assert(attempt(0U, "{\"password\":\"correct horse battery staple\"}") == "429 Too Many Requests");
+        assert(g_last_response.find("rate_limited") != std::string::npos);
+        const std::string* retry_after = find_response_header("Retry-After");
+        assert(retry_after != nullptr && (*retry_after == "2" || *retry_after == "1"));
+        assert(find_response_header("Set-Cookie") == nullptr);
+        assert(attempt(7U, "{\"password\":\"nope\"}") == "401 Unauthorized");
+        login_limiter = service::LoginRateLimiterState{};
     }
 
     // --- Correct password: 200, Set-Cookie issued, session created. ---

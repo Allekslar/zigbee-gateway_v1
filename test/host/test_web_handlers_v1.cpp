@@ -126,6 +126,8 @@ int main() {
     route_ctx.runtime = &runtime;
     route_ctx.next_correlation_id = &next_id;
     route_ctx.sessions = &session_store_state;
+    static service::LoginRateLimiterState route_ctx_login_limiter{};
+    route_ctx.login_limiter = &route_ctx_login_limiter;
     route_ctx.expected_origin = "https://zigbee-gateway-test.local";
     route_ctx.physical_presence = &physical_presence_state;
     route_ctx.commissioning_window = &commissioning_window_state;

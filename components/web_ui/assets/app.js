@@ -143,7 +143,7 @@
     try {
       return await sendJson(url, options);
     } catch (error) {
-      if (url.indexOf("/api/v1/auth/") === 0) {
+      if (url === "/api/v1/auth/login" || url === "/api/v1/auth/session") {
         throw error;
       }
       if (error && error.status === 401 && sessionActive) {
@@ -226,6 +226,7 @@
       const reason = payload && payload.error ? payload.error : "request_failed";
       const error = new Error(reason);
       error.status = response.status;
+      error.retryAfter = Number(response.headers.get("Retry-After")) || 0;
       error.payload = payload;
       throw error;
     }
@@ -1222,6 +1223,7 @@
   const loginSubmit = byId("login-submit");
   const loginMessage = byId("login-message");
   const appRoot = byId("app-root");
+  const logoutBtn = byId("logout-btn");
   let appStarted = false;
 
   function showLogin(message, isError) {
@@ -1249,6 +1251,9 @@
     }
     if (appRoot) {
       appRoot.hidden = false;
+    }
+    if (logoutBtn) {
+      logoutBtn.hidden = !csrfToken; // development profile: no sessions
     }
     if (appStarted) {
       refreshAll();
@@ -1306,6 +1311,20 @@
     return false;
   }
 
+  bind(logoutBtn, "click", async function () {
+    logoutBtn.disabled = true;
+    try {
+      await requestJson("/api/v1/auth/logout", { method: "POST" });
+    } catch (error) {
+      if (!error || error.status !== 401) {
+        logoutBtn.disabled = false;
+        setStatus("Sign-out failed: " + String(error && error.message ? error.message : error), "error");
+        return;
+      }
+    }
+    window.location.reload(); // drops everything this page has loaded
+  });
+
   bind(loginForm, "submit", async function (event) {
     event.preventDefault();
     const password = loginPassword ? loginPassword.value : "";
@@ -1331,7 +1350,7 @@
           signedIn = true;
         } catch (error) {
           lastError = error;
-          if (error && error.status === 401) {
+          if (error && (error.status === 401 || error.status === 429)) {
             break;
           }
           if (attempt < 2) {
@@ -1349,9 +1368,20 @@
     } catch (error) {
       const status = error && error.status;
       const reason = error && error.message ? error.message : "sign-in failed";
-      showLogin(
-        status === 401 ? "Wrong password." : "Sign-in failed (connection): " + reason,
-        true);
+      if (status === 429) {
+        const seconds = error.retryAfter || 60;
+        showLogin("Too many attempts. Try again in " + String(seconds) + " s.", true);
+        await delay(seconds * 1000);
+        if (!sessionActive) {
+          showLogin("You can try again now.", false);
+        }
+      } else if (status === 401) {
+        showLogin("Wrong password.", true);
+      } else if (reason === "no_capacity") {
+        showLogin("Too many open sessions. Sign out elsewhere or wait 15 minutes.", true);
+      } else {
+        showLogin("Sign-in failed (connection): " + reason, true);
+      }
     } finally {
       if (loginSubmit) {
         loginSubmit.disabled = false;
