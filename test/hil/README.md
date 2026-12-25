@@ -250,7 +250,7 @@ device will return to the base firmware on its own after reboot — but the stag
 waits for `stage=idle` before that rollback happens, so staging passes cleanly.
 
 The smoke test submits the OTA URL without a manifest, so it does not test signature
-verification. Run it as a basic connectivity/download/reboot check independently of staging.
+verification and needs firmware built with `CONFIG_ZGW_OTA_ALLOW_HTTP_URLS_FOR_TESTING=y`. Run it as a basic connectivity/download/reboot check independently of staging.
 
 **Required order per test session:**
 

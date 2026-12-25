@@ -102,6 +102,11 @@ extern "C" esp_err_t httpd_query_key_value(const char* qry, const char* key, cha
     return ESP_OK;
 }
 
+extern "C" bool hal_ota_platform_verify_manifest_signature(
+    const char*, size_t, const char*, const char*, const char* signature_hex) {
+    return std::strcmp(signature_hex, "900d") == 0;
+}
+
 extern "C" int hal_ota_platform_perform_https_update(
     const hal_ota_https_request_t* request,
     hal_ota_progress_cb_t progress_cb,
@@ -178,6 +183,15 @@ int main() {
     assert(g_last_response.find("\"error\":\"invalid_url\"") != std::string::npos);
 
     g_request_body = "{\"url\":\"https://updates.local/gateway.bin\",\"target_version\":\"1.2.3\"}";
+    req.content_len = static_cast<int>(g_request_body.size());
+    g_last_response.clear();
+    assert(web_ui::ota_post_handler(&req) == ESP_OK);
+    assert(g_last_response.find("\"error\":\"invalid_ota_manifest\"") != std::string::npos);
+
+    g_request_body =
+        "{\"url\":\"https://updates.local/gateway.bin\",\"target_version\":\"1.2.3\","
+        "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"signature_algo\":\"ecdsa-p256-sha256\","
+        "\"signature_key_id\":\"ota-release-v1\",\"signature\":\"900d\"}";
     assert(g_request_body.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
     req.content_len = static_cast<int>(g_request_body.size());
     g_last_response.clear();
@@ -236,7 +250,8 @@ int main() {
     assert(g_last_response.find("\"error\":\"invalid_body\"") == std::string::npos);
 
     g_request_body =
-        "{\"url\":\"https://updates.local/gateway.bin\",\"project\":\"foreign-project\"}";
+        "{\"url\":\"https://updates.local/gateway.bin\",\"project\":\"foreign-project\","
+        "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}";
     assert(g_request_body.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
     req.content_len = static_cast<int>(g_request_body.size());
     g_last_response.clear();

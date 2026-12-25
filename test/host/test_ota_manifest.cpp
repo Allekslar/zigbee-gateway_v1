@@ -54,7 +54,18 @@ extern "C" bool hal_ota_platform_verify_manifest_signature(
 int main() {
     const service::OtaManifestContext context = make_context();
 
+    std::strncpy(g_expected_signature_algo, "ecdsa-p256-sha256", sizeof(g_expected_signature_algo) - 1U);
+    std::strncpy(
+        g_expected_public_key_pem,
+        "-----BEGIN PUBLIC KEY-----\nota-release-v1-test-key\n-----END PUBLIC KEY-----\n",
+        sizeof(g_expected_public_key_pem) - 1U);
+    std::strncpy(g_expected_signature, "test-signature", sizeof(g_expected_signature) - 1U);
+
     service::OtaManifest defaults = make_manifest("https://updates.local/gateway.bin");
+    std::strncpy(defaults.sha256.data(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", defaults.sha256.size() - 1U);
+    std::strncpy(defaults.signature_algo.data(), "ecdsa-p256-sha256", defaults.signature_algo.size() - 1U);
+    std::strncpy(defaults.signature_key_id.data(), "ota-release-v1", defaults.signature_key_id.size() - 1U);
+    std::strncpy(defaults.signature.data(), "test-signature", defaults.signature.size() - 1U);
     service::apply_ota_manifest_defaults(context, &defaults);
     assert(std::strcmp(defaults.project.data(), "zigbee_gateway") == 0);
     assert(std::strcmp(defaults.board.data(), "zigbee-gateway-esp32c6") == 0);
@@ -62,11 +73,23 @@ int main() {
     assert(defaults.min_schema == 3U);
     assert(service::validate_ota_manifest(defaults, context) == service::OtaManifestValidationStatus::kOk);
 
+    service::OtaManifest no_sha = defaults;
+    no_sha.sha256[0] = '\0';
+    assert(service::validate_ota_manifest(no_sha, context) == service::OtaManifestValidationStatus::kInvalidSha256);
+
+    service::OtaManifest unsigned_manifest = defaults;
+    unsigned_manifest.signature_algo[0] = '\0';
+    unsigned_manifest.signature_key_id[0] = '\0';
+    unsigned_manifest.signature[0] = '\0';
+    assert(service::validate_ota_manifest(unsigned_manifest, context) ==
+           service::OtaManifestValidationStatus::kMissingSignature);
+
     service::OtaManifest bad_sha = defaults;
     std::strncpy(bad_sha.sha256.data(), "xyz", bad_sha.sha256.size() - 1U);
     assert(service::validate_ota_manifest(bad_sha, context) == service::OtaManifestValidationStatus::kInvalidSha256);
 
-    service::OtaManifest insecure_url = make_manifest("http://updates.local/gateway.bin");
+    service::OtaManifest insecure_url = defaults;
+    std::strncpy(insecure_url.url.data(), "http://updates.local/gateway.bin", insecure_url.url.size() - 1U);
     service::apply_ota_manifest_defaults(context, &insecure_url);
     assert(service::validate_ota_manifest(insecure_url, context) == service::OtaManifestValidationStatus::kInvalidUrl);
 
@@ -107,13 +130,6 @@ int main() {
     std::strncpy(signed_manifest.signature_algo.data(), "ecdsa-p256-sha256", signed_manifest.signature_algo.size() - 1U);
     std::strncpy(signed_manifest.signature_key_id.data(), "ota-release-v1", signed_manifest.signature_key_id.size() - 1U);
     std::strncpy(signed_manifest.signature.data(), "test-signature", signed_manifest.signature.size() - 1U);
-
-    std::strncpy(g_expected_signature_algo, "ecdsa-p256-sha256", sizeof(g_expected_signature_algo) - 1U);
-    std::strncpy(
-        g_expected_public_key_pem,
-        "-----BEGIN PUBLIC KEY-----\nota-release-v1-test-key\n-----END PUBLIC KEY-----\n",
-        sizeof(g_expected_public_key_pem) - 1U);
-    std::strncpy(g_expected_signature, "test-signature", sizeof(g_expected_signature) - 1U);
 
     char expected_payload[service::kOtaManifestSigningPayloadMaxLen]{};
     assert(service::build_ota_manifest_signing_payload(signed_manifest, expected_payload, sizeof(expected_payload)));

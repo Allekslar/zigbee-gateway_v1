@@ -94,6 +94,25 @@ bool ConnectivityManager::start_provisioning_ap(const char* ssid, const char* pa
     return true;
 }
 
+void ConnectivityManager::close_unused_provisioning_ap() noexcept {
+    if (!provisioning_ap_open_.load(std::memory_order_acquire)) {
+        return;
+    }
+    size_t client_count = 0U;
+    if (hal_wifi_get_ap_client_count(&client_count) != HAL_WIFI_STATUS_OK || client_count > 0U) {
+        CM_LOGW("Provisioning AP kept open: in use");
+        return;
+    }
+    // Cleared first: a retry on the runtime task must not reopen the AP while
+    // the flag says it is closed.
+    provisioning_ap_open_.store(false, std::memory_order_release);
+    if (hal_wifi_stop_ap() != HAL_WIFI_STATUS_OK) {
+        provisioning_ap_open_.store(true, std::memory_order_release);
+        return;
+    }
+    CM_LOGI("Provisioning AP closed: memory needed");
+}
+
 ConnectivityAutoconnectResult ConnectivityManager::autoconnect_at_boot(ServiceRuntime& runtime) noexcept {
     // Waits for the result: app_main needs it to decide about the provisioning
     // AP. The runtime task already runs and stays out until this has finished.
@@ -166,6 +185,11 @@ bool ConnectivityManager::start_connect(
     // still be in APSTA.
     if (hal_wifi_set_mode(keep_ap ? HAL_WIFI_MODE_APSTA : HAL_WIFI_MODE_STA) != HAL_WIFI_STATUS_OK) {
         return false;
+    }
+
+    if (keep_ap) {
+        // Another task may have closed it meanwhile; it is open again now.
+        provisioning_ap_open_.store(true, std::memory_order_release);
     }
 
     // Later attempts must not block the runtime task for seconds each time;

@@ -52,7 +52,8 @@ config ZGW_OTA_ALLOW_HTTP_URLS_FOR_TESTING
     default n
     help
         Keep disabled for production. When enabled, OTA can download over
-        plaintext HTTP, which bypasses TLS trust checks and should be used
+        plaintext HTTP, which bypasses TLS trust checks, and accepts requests
+        without a signed manifest. It should be used
         only for controlled lab/HIL scenarios.
 
 config ZGW_OTA_AUTO_REBOOT_ENABLED

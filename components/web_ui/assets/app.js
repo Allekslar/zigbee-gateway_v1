@@ -53,8 +53,7 @@
     configLastStatus: byId("config-last-status"),
     configRevision: byId("config-revision"),
     otaForm: byId("ota-form"),
-    otaUrl: byId("ota-url"),
-    otaTargetInput: byId("ota-target-input"),
+    otaManifest: byId("ota-manifest"),
     otaSubmitBtn: byId("ota-submit-btn"),
     otaCurrentVersion: byId("ota-current-version"),
     otaTargetVersion: byId("ota-target-version"),
@@ -1089,10 +1088,9 @@
       return;
     }
 
-    const url = ui.otaUrl.value.trim();
-    const targetVersion = ui.otaTargetInput.value.trim();
-    if (!url) {
-      setStatus("OTA URL is required", "error");
+    const file = ui.otaManifest.files && ui.otaManifest.files[0];
+    if (!file) {
+      setStatus("Choose the update manifest file", "error");
       return;
     }
 
@@ -1103,12 +1101,30 @@
 
     setStatus("Starting OTA...", "warn");
     try {
+      let manifest;
+      try {
+        manifest = JSON.parse(await file.text());
+      } catch (_error) {
+        manifest = null;
+      }
+      if (!manifest || typeof manifest.url !== "string") {
+        throw new Error("this file is not an update manifest");
+      }
       const accepted = await requestJson("/api/ota", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url: url,
-          target_version: targetVersion,
+          url: manifest.url,
+          target_version: manifest.version,
+          sha256: manifest.sha256,
+          project: manifest.project,
+          board: manifest.board,
+          chip_target: manifest.chip_target,
+          min_schema: manifest.min_schema,
+          allow_downgrade: manifest.allow_downgrade,
+          signature_algo: manifest.signature_algo,
+          signature_key_id: manifest.signature_key_id,
+          signature: manifest.signature,
         }),
       });
       const requestId = extractRequestId(accepted);
