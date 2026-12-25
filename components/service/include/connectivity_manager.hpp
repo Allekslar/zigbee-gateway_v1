@@ -33,7 +33,8 @@ public:
     bool ensure_zigbee_started(ServiceRuntime& runtime) noexcept;
     bool zigbee_started() const noexcept;
 
-    // Call periodically: keeps trying the saved network while disconnected.
+    // Call periodically: keeps trying the saved network while disconnected and
+    // closes the provisioning AP once it is no longer needed.
     void service_autoconnect(ServiceRuntime& runtime, uint32_t now_ms, bool network_connected) noexcept;
     void clear_autoconnect_backoff(ServiceRuntime& runtime) noexcept;
 
@@ -44,11 +45,16 @@ private:
     ConnectivityAutoconnectResult autoconnect(ServiceRuntime& runtime, bool wait_for_result) noexcept;
     bool start_connect(const char* ssid, const char* password, bool wait_for_result) noexcept;
     void schedule_autoconnect(ServiceRuntime& runtime) noexcept;
+    void service_provisioning_ap(uint32_t now_ms) noexcept;
 
     uint32_t autoconnect_delay_ms_{kAutoconnectDelayMinMs};
     std::atomic<bool> boot_autoconnect_finished_{false};
     bool autoconnect_attempt_pending_{false};
     uint32_t next_autoconnect_attempt_ms_{0};
+    std::atomic<bool> provisioning_ap_open_{false};
+    bool ap_close_scheduled_{false};
+    uint32_t ap_close_at_ms_{0};
+    uint32_t next_ap_check_ms_{0};
     bool zigbee_started_{false};
     bool zigbee_start_allowed_{false};
 };

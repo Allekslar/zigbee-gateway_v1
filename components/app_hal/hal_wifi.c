@@ -21,6 +21,7 @@ static void* s_context = 0;
 #ifndef ESP_PLATFORM
 static hal_wifi_mode_t s_mock_mode = HAL_WIFI_MODE_NULL;
 static bool s_simulate_connect_failure = false;
+static size_t s_mock_ap_client_count = 0U;
 
 static void host_copy_cstr(char* dst, size_t dst_capacity, const char* src) {
     if (dst == NULL || src == NULL || dst_capacity == 0U) {
@@ -387,8 +388,32 @@ hal_wifi_status_t hal_wifi_start_ap(const char* ssid, const char* password) {
     (void)ssid;
     (void)password;
     s_mock_mode = HAL_WIFI_MODE_AP;
-    if (s_callbacks.on_network_up != 0) {
-        s_callbacks.on_network_up(s_context);
+    return HAL_WIFI_STATUS_OK;
+#endif
+}
+
+hal_wifi_status_t hal_wifi_stop_ap(void) {
+#ifdef ESP_PLATFORM
+    const hal_wifi_status_t lock_status = wifi_ops_lock();
+    if (lock_status != HAL_WIFI_STATUS_OK) {
+        return lock_status;
+    }
+
+    // No esp_wifi_stop() here, unlike hal_wifi_set_mode(): it would drop the
+    // STA connection as well.
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_err_t err = esp_wifi_get_mode(&mode);
+    if (err == ESP_OK && (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA)) {
+        err = esp_wifi_set_mode(WIFI_MODE_STA);
+        if (err == ESP_OK) {
+            s_last_mode = WIFI_MODE_STA;
+        }
+    }
+    wifi_ops_unlock();
+    return err == ESP_OK ? HAL_WIFI_STATUS_OK : HAL_WIFI_STATUS_ERR;
+#else
+    if (s_mock_mode == HAL_WIFI_MODE_AP || s_mock_mode == HAL_WIFI_MODE_APSTA) {
+        s_mock_mode = HAL_WIFI_MODE_STA;
     }
     return HAL_WIFI_STATUS_OK;
 #endif
@@ -544,7 +569,7 @@ hal_wifi_status_t hal_wifi_get_ap_client_count(size_t* count) {
     wifi_ops_unlock();
     return HAL_WIFI_STATUS_OK;
 #else
-    *count = 0U;
+    *count = s_mock_ap_client_count;
     return HAL_WIFI_STATUS_OK;
 #endif
 }
@@ -743,6 +768,14 @@ void hal_wifi_simulate_network_up(void) {
 void hal_wifi_simulate_connect_failure(bool enable) {
 #ifndef ESP_PLATFORM
     s_simulate_connect_failure = enable;
+#endif
+}
+
+void hal_wifi_simulate_ap_client_count(size_t count) {
+#ifndef ESP_PLATFORM
+    s_mock_ap_client_count = count;
+#else
+    (void)count;
 #endif
 }
 

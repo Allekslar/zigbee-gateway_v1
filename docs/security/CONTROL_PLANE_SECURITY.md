@@ -1978,6 +1978,28 @@ Not limited: `auth/password` (needs a session) and `provisioning/enroll`
 (needs the device's proof of possession, whose length the code does not
 enforce, and only while commissioning is active).
 
+### 2.21 How long the provisioning access point stays open
+
+The access point opens at boot when no Wi-Fi network is saved or the saved one
+cannot be reached. It used to close at the first retry, about 15 seconds later,
+and only a restart opened it again.
+
+- It now stays open until the gateway is connected. Retries of the saved network
+  (15, 30, then every 60 seconds) run next to it. During an attempt the radio
+  briefly leaves the access point's channel, so joining may need a second try.
+- While a client is joined to the access point, the saved network is not
+  retried, so nobody is cut off during setup. A device left joined therefore
+  delays the return to the saved network. One that leaves without signing off
+  counts as joined for about five more minutes (ESP-IDF default).
+- Zigbee runs at the same time. ESP-IDF 5.5 does not list an access point next to
+  a Zigbee router as a supported combination, so Zigbee may be less reliable
+  while the access point is open. This has not been measured.
+- Once connected, it closes after 60 seconds without clients.
+- It does not open when the network is lost during operation. After changing the
+  router or its password, restart the gateway to get the access point.
+
+The passphrase is still random per boot and shown only on the serial console.
+
 ## 3. What is explicitly deferred
 
 Every other S6 required change remains unimplemented -- these four
