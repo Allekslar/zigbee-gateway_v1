@@ -41,7 +41,7 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
             "${WEB_UI_STYLE_CSS_GZ}"
             "${WEB_UI_APP_JS_GZ}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${WEB_UI_ASSET_GZ_DIR}"
-        COMMAND "${Python3_EXECUTABLE}" "${WEB_UI_GZIP_SCRIPT}" "${CMAKE_CURRENT_LIST_DIR}/assets/index.html" "${WEB_UI_INDEX_HTML_GZ}"
+        COMMAND "${Python3_EXECUTABLE}" "${WEB_UI_GZIP_SCRIPT}" "${CMAKE_CURRENT_LIST_DIR}/assets/index.html" "${WEB_UI_INDEX_HTML_GZ}" "${CMAKE_CURRENT_LIST_DIR}/assets/style.css" "${CMAKE_CURRENT_LIST_DIR}/assets/app.js"
         COMMAND "${Python3_EXECUTABLE}" "${WEB_UI_GZIP_SCRIPT}" "${CMAKE_CURRENT_LIST_DIR}/assets/style.css" "${WEB_UI_STYLE_CSS_GZ}"
         COMMAND "${Python3_EXECUTABLE}" "${WEB_UI_GZIP_SCRIPT}" "${CMAKE_CURRENT_LIST_DIR}/assets/app.js" "${WEB_UI_APP_JS_GZ}"
         DEPENDS

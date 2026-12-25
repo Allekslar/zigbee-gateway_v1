@@ -3,6 +3,9 @@
 
 #include "web_routes.hpp"
 
+#include "capability.hpp"
+#include "web_route_auth_dispatch.hpp"
+
 #include <inttypes.h>
 #include <cstdio>
 
@@ -162,15 +165,15 @@ bool register_config_routes(void* server_handle, WebRouteContext* context) noexc
     config_reporting_post_uri.user_ctx = context;
 
     auto handle = static_cast<httpd_handle_t>(server_handle);
-    if (httpd_register_uri_handler(handle, &config_get_uri) != ESP_OK) {
+    if (!register_profile_scoped_uri_handler(handle, config_get_uri, service::Capability::kReadStatus)) {
         return false;
     }
 
-    if (httpd_register_uri_handler(handle, &config_post_uri) != ESP_OK) {
+    if (!register_profile_scoped_uri_handler(handle, config_post_uri, service::Capability::kManageNetwork)) {
         return false;
     }
 
-    if (httpd_register_uri_handler(handle, &config_reporting_post_uri) != ESP_OK) {
+    if (!register_profile_scoped_uri_handler(handle, config_reporting_post_uri, service::Capability::kManageNetwork)) {
         return false;
     }
 

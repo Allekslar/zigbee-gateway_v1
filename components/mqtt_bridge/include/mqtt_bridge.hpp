@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "mqtt_connect_breaker.hpp"
 #include "mqtt_discovery.hpp"
 #include "mqtt_serializer.hpp"
 #include "mqtt_serializer_v1.hpp"
@@ -23,10 +24,9 @@ namespace mqtt_bridge {
 // even once moved to a lifecycle-scoped allocation it then starved
 // mbedtls_ssl_setup() of the memory a TLS session needs. 48 entries is ~21KB.
 // Overflow is a normal, expected condition at this size rather than an error:
-// sync_snapshot() detects it and withholds its cache commit, so the next pass
-// republishes whatever was dropped (see that function's own commit block).
-// The cost of a burst larger than the queue is therefore extra latency, not a
-// lost publication.
+// sync_snapshot() stages whole devices, commits those that fit and carries the
+// rest over to the next pass. A message leaves the queue only once the MQTT
+// client has accepted it.
 constexpr std::size_t kMaxMqttPublicationsPerSync = 48U;
 constexpr uint32_t kMqttPowerOverrideWindowMs = 15000U;
 
@@ -98,7 +98,9 @@ private:
     void set_power_override(uint16_t short_addr, bool on) noexcept;
     void apply_power_overrides(service::MqttBridgeSnapshot* snapshot) noexcept;
     bool publish_message(const MqttPublishedMessage& message) noexcept;
-    bool publish_homeassistant_discovery(const service::MqttBridgeSnapshot& snapshot, bool force_republish) noexcept;
+    // Worker task only, without state_lock_ held. Publishes the devices marked in
+    // cached_discovery_; stops at the first failure and continues next time.
+    void publish_homeassistant_discovery() noexcept;
     void sync_device_state(uint16_t short_addr, bool on) noexcept;
     uint32_t next_command_correlation_id() noexcept;
     // Formats the canonical FD-17 gateway_id into gateway_id_hex_ once
@@ -116,6 +118,9 @@ private:
         const uint8_t* payload,
         std::size_t payload_len) noexcept;
     void run_loop() noexcept;
+    // Releases or re-creates the MQTT client as the breaker decides. Worker
+    // task only: esp-mqtt refuses to be stopped from its own event task.
+    void service_transport_lifecycle() noexcept;
     bool ensure_task_started() noexcept;
     bool start_transport() noexcept;
     bool subscribe_command_topics() noexcept;
@@ -128,9 +133,27 @@ private:
     service::MqttBridgeDeviceSnapshot cached_devices_[service::kServiceMaxDevices]{};
     service::MqttBridgeDeviceSnapshot sync_devices_scratch_[service::kServiceMaxDevices]{};
     uint16_t cached_device_count_{0};
+    // Parallel to the two arrays above: the entry is known but still has to be
+    // published in full (after a reconnect, or carried over by an overflow).
+    bool cached_needs_publish_[service::kServiceMaxDevices]{};
+    bool sync_needs_publish_scratch_[service::kServiceMaxDevices]{};
+    enum class DiscoveryWork : uint8_t { kNone, kPublish, kPublishAndSweepLegacy };
+    DiscoveryWork cached_discovery_[service::kServiceMaxDevices]{};
+    DiscoveryWork sync_discovery_scratch_[service::kServiceMaxDevices]{};
+    // Devices removed since start(). Their offline message is repeated after
+    // every reconnect: a message the client accepted may still be lost with the
+    // connection, and nothing else would correct the retained "online".
+    struct PendingOffline {
+        char device_id_hex[kV1DeviceIdHexLength + 1U]{};
+        bool queued{false};
+    };
+    PendingOffline pending_offline_[service::kServiceMaxDevices]{};
+    uint16_t pending_offline_count_{0};
+    // The once-per-boot legacy tombstone sweep still has devices left.
+    bool legacy_sweep_incomplete_{false};
     bool cache_initialized_{false};
     // Lifecycle-scoped, NOT permanently reserved .bss. At
-    // kMaxMqttPublicationsPerSync (192) x sizeof(MqttPublishedMessage) (452)
+    // the original 192 entries x sizeof(MqttPublishedMessage) (452)
     // this queue is ~85KB -- as a plain member array it made the whole
     // MqttBridge object ~99KB of .bss, permanently reserved whether or not
     // MQTT was ever used. Real HIL testing found that this single array is
@@ -139,30 +162,31 @@ private:
     // association, so the driver could not allocate a buffer for its own
     // management frames and every connection attempt failed (the driver's
     // "m f auth"/"m f assoc req"/"alloc eb ... fail" messages are exactly
-    // that allocation failing). Allocated on demand instead -- in start(),
-    // i.e. only once the network is already up, which is precisely when the
-    // Wi-Fi association buffers are no longer needed -- and released in
-    // stop(). Capacity and drop-when-full semantics are unchanged; a failed
-    // allocation simply leaves the capacity at 0, which the existing
-    // capacity guards already treat as "queue full" (publications are
-    // skipped, the same graceful degradation this bridge already applies to
-    // any other publication-build failure).
+    // that allocation failing). Held only while the transport is connected;
+    // a failed allocation leaves the capacity at 0, which the capacity guards
+    // treat as "queue full".
     MqttPublishedMessage* pending_publications_{nullptr};
     std::size_t pending_publication_capacity_{0};
     std::size_t pending_publication_count_{0};
+    // Detects that the queue was dropped while its head was being published.
+    uint32_t queue_generation_{0};
     service::ServiceRuntimeApi* runtime_{nullptr};
     std::atomic<uint32_t> published_message_count_{0};
     std::atomic<bool> transport_enabled_{false};
     std::atomic<bool> command_topics_subscribed_{false};
-    bool discovery_republish_requested_{true};
+    MqttConnectBreaker breaker_{};  // guarded by state_lock_
     HomeAssistantDiscoveryMessage discovery_messages_scratch_[kMaxDiscoveryMessagesPerDevice]{};
     PendingPowerOverride power_overrides_[service::kServiceMaxDevices]{};
     mutable service::RuntimeLock state_lock_{};
     char gateway_id_hex_[kV1GatewayIdHexLength + 1U]{};
     bool gateway_id_hex_ready_{false};
-    bool legacy_discovery_tombstoned_{false};
 #ifdef ESP_PLATFORM
     void* task_handle_{nullptr};
+    bool was_paused_{false};
+#else
+    // Host builds have no transport; tests make it fail and count its use.
+    bool host_publish_ok_{true};
+    uint32_t host_publish_count_{0};
 #endif
 };
 

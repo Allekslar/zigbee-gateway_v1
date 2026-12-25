@@ -11,6 +11,8 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_tls_errors.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "mqtt_client.h"
 
 #include "log_tags.h"
@@ -27,6 +29,7 @@ typedef struct {
     bool initialized;
     bool started;
     bool connected;
+    volatile bool paused;
 #ifdef ESP_PLATFORM
     esp_mqtt_client_handle_t client;
     esp_event_handler_instance_t event_handle;
@@ -47,6 +50,29 @@ static void hal_mqtt_reset_runtime_flags(void);
 
 #ifdef ESP_PLATFORM
 static const char* kTag = LOG_TAG_HAL_MQTT;
+
+// QoS 1 messages are copied to the heap until acknowledged; without a limit a
+// slow or vanished broker lets a publication burst exhaust memory.
+#define HAL_MQTT_OUTBOX_LIMIT_BYTES (12U * 1024U)
+
+// Keeps the client alive while another task uses it, and serializes creation
+// and destruction. Must NOT be taken on the MQTT event task (subscribe,
+// callbacks): destroying the client waits for that task to finish.
+static StaticSemaphore_t s_client_lock_storage;
+static SemaphoreHandle_t s_client_lock = NULL;
+
+// First called from the bridge's start(), before any other user exists.
+static void hal_mqtt_client_lock(void) {
+    if (s_client_lock == NULL) {
+        s_client_lock = xSemaphoreCreateMutexStatic(&s_client_lock_storage);
+    }
+    (void)xSemaphoreTake(s_client_lock, portMAX_DELAY);
+}
+
+static void hal_mqtt_client_unlock(void) {
+    (void)xSemaphoreGive(s_client_lock);
+}
+
 static void hal_mqtt_event_handler(void* handler_args, esp_event_base_t base, int32_t event_id, void* event_data);
 
 static const char* hal_mqtt_configured_uri(void) {
@@ -71,6 +97,7 @@ static hal_mqtt_status_t hal_mqtt_create_client_from_state(void) {
     client_config.network.timeout_ms = g_hal_mqtt.network_timeout_ms;
     client_config.network.reconnect_timeout_ms = g_hal_mqtt.reconnect_timeout_ms;
     client_config.network.disable_auto_reconnect = !g_hal_mqtt.auto_reconnect;
+    client_config.outbox.limit = HAL_MQTT_OUTBOX_LIMIT_BYTES;
 
     ESP_LOGI(
         kTag,
@@ -289,16 +316,13 @@ hal_mqtt_status_t hal_mqtt_init(const hal_mqtt_config_t* config) {
         return HAL_MQTT_STATUS_DISABLED;
     }
 
-    const hal_mqtt_status_t config_status = hal_mqtt_apply_config(config);
-    if (config_status != HAL_MQTT_STATUS_OK) {
-        return config_status;
+    hal_mqtt_client_lock();
+    hal_mqtt_status_t status = g_hal_mqtt.paused ? HAL_MQTT_STATUS_FAILED : hal_mqtt_apply_config(config);
+    if (status == HAL_MQTT_STATUS_OK && !g_hal_mqtt.initialized) {
+        status = hal_mqtt_create_client_from_state();
     }
-
-    if (g_hal_mqtt.initialized) {
-        return HAL_MQTT_STATUS_OK;
-    }
-
-    return hal_mqtt_create_client_from_state();
+    hal_mqtt_client_unlock();
+    return status;
 #else
     const hal_mqtt_status_t config_status = hal_mqtt_apply_config(config);
     if (config_status != HAL_MQTT_STATUS_OK) {
@@ -325,22 +349,21 @@ hal_mqtt_status_t hal_mqtt_start(void) {
         ESP_LOGI(kTag, "MQTT start skipped because transport is disabled uri=%s", hal_mqtt_configured_uri());
         return HAL_MQTT_STATUS_DISABLED;
     }
-    if (!g_hal_mqtt.initialized || g_hal_mqtt.client == NULL) {
-        return HAL_MQTT_STATUS_NOT_INITIALIZED;
+    hal_mqtt_status_t status = HAL_MQTT_STATUS_OK;
+    hal_mqtt_client_lock();
+    if (g_hal_mqtt.client == NULL) {
+        status = HAL_MQTT_STATUS_NOT_INITIALIZED;
+    } else if (!g_hal_mqtt.started) {
+        ESP_LOGI(kTag, "Starting MQTT transport uri=%s", hal_mqtt_configured_uri());
+        if (esp_mqtt_client_start(g_hal_mqtt.client) == ESP_OK) {
+            g_hal_mqtt.started = true;
+        } else {
+            ESP_LOGE(kTag, "MQTT start failed uri=%s", hal_mqtt_configured_uri());
+            status = HAL_MQTT_STATUS_FAILED;
+        }
     }
-    if (g_hal_mqtt.started) {
-        return HAL_MQTT_STATUS_OK;
-    }
-
-    ESP_LOGI(kTag, "Starting MQTT transport uri=%s", hal_mqtt_configured_uri());
-    if (esp_mqtt_client_start(g_hal_mqtt.client) != ESP_OK) {
-        ESP_LOGE(kTag, "MQTT start failed uri=%s", hal_mqtt_configured_uri());
-        return HAL_MQTT_STATUS_FAILED;
-    }
-
-    g_hal_mqtt.started = true;
-    ESP_LOGI(kTag, "MQTT start requested uri=%s", hal_mqtt_configured_uri());
-    return HAL_MQTT_STATUS_OK;
+    hal_mqtt_client_unlock();
+    return status;
 #else
     if (!g_hal_mqtt.initialized) {
         return HAL_MQTT_STATUS_NOT_INITIALIZED;
@@ -352,81 +375,61 @@ hal_mqtt_status_t hal_mqtt_start(void) {
 #endif
 }
 
-hal_mqtt_status_t hal_mqtt_stop(void) {
 #ifdef ESP_PLATFORM
-    if (!hal_mqtt_transport_enabled()) {
-        return HAL_MQTT_STATUS_DISABLED;
+// Destroying also stops a running client. A client whose task already exited by
+// itself cannot be "stopped", so stop is deliberately not a precondition.
+static hal_mqtt_status_t hal_mqtt_destroy_client_locked(void) {
+    if (g_hal_mqtt.client != NULL) {
+        if (esp_mqtt_client_destroy(g_hal_mqtt.client) != ESP_OK) {
+            return HAL_MQTT_STATUS_FAILED;
+        }
+        g_hal_mqtt.client = NULL;
+        ESP_LOGI(kTag, "MQTT transport resources released uri=%s", hal_mqtt_configured_uri());
     }
-    if (!g_hal_mqtt.initialized || g_hal_mqtt.client == NULL) {
-        return HAL_MQTT_STATUS_NOT_INITIALIZED;
-    }
-    if (!g_hal_mqtt.started) {
-        return HAL_MQTT_STATUS_OK;
-    }
-
-    if (esp_mqtt_client_stop(g_hal_mqtt.client) != ESP_OK) {
-        return HAL_MQTT_STATUS_FAILED;
-    }
+    g_hal_mqtt.initialized = false;
     hal_mqtt_reset_runtime_flags();
     return HAL_MQTT_STATUS_OK;
-#else
-    g_hal_mqtt.started = false;
-    g_hal_mqtt.connected = false;
-    hal_mqtt_dispatch_disconnected();
-    return HAL_MQTT_STATUS_OK;
-#endif
 }
+#endif
 
 hal_mqtt_status_t hal_mqtt_release_resources(void) {
 #ifdef ESP_PLATFORM
     if (!hal_mqtt_transport_enabled()) {
         return HAL_MQTT_STATUS_DISABLED;
     }
-    if (!g_hal_mqtt.initialized && g_hal_mqtt.client == NULL) {
-        return HAL_MQTT_STATUS_OK;
-    }
-    if (g_hal_mqtt.client == NULL) {
-        g_hal_mqtt.initialized = false;
-        hal_mqtt_reset_runtime_flags();
-        return HAL_MQTT_STATUS_OK;
-    }
-    if (g_hal_mqtt.started && esp_mqtt_client_stop(g_hal_mqtt.client) != ESP_OK) {
-        return HAL_MQTT_STATUS_FAILED;
-    }
-    if (esp_mqtt_client_destroy(g_hal_mqtt.client) != ESP_OK) {
-        return HAL_MQTT_STATUS_FAILED;
-    }
-    g_hal_mqtt.client = NULL;
+    hal_mqtt_client_lock();
+    const hal_mqtt_status_t status = hal_mqtt_destroy_client_locked();
+    hal_mqtt_client_unlock();
+    return status;
+#else
     g_hal_mqtt.initialized = false;
     hal_mqtt_reset_runtime_flags();
-    ESP_LOGI(kTag, "MQTT transport resources released uri=%s", hal_mqtt_configured_uri());
-    return HAL_MQTT_STATUS_OK;
-#else
-    g_hal_mqtt.started = false;
-    g_hal_mqtt.connected = false;
-    g_hal_mqtt.initialized = false;
     return HAL_MQTT_STATUS_OK;
 #endif
 }
 
-hal_mqtt_status_t hal_mqtt_restore_resources(void) {
+void hal_mqtt_pause(void) {
 #ifdef ESP_PLATFORM
     if (!hal_mqtt_transport_enabled()) {
-        return HAL_MQTT_STATUS_DISABLED;
+        return;
     }
-    if (g_hal_mqtt.initialized && g_hal_mqtt.client != NULL) {
-        return HAL_MQTT_STATUS_OK;
-    }
-    if (g_hal_mqtt.broker_uri[0] == '\0' || g_hal_mqtt.client_id[0] == '\0' ||
-        g_hal_mqtt.keepalive_sec == 0U || g_hal_mqtt.network_timeout_ms == 0U ||
-        g_hal_mqtt.reconnect_timeout_ms == 0U) {
-        return HAL_MQTT_STATUS_NOT_INITIALIZED;
-    }
-    return hal_mqtt_create_client_from_state();
+    hal_mqtt_client_lock();
+    g_hal_mqtt.paused = true;
+    (void)hal_mqtt_destroy_client_locked();
+    hal_mqtt_client_unlock();
 #else
-    g_hal_mqtt.initialized = true;
-    return HAL_MQTT_STATUS_OK;
+    g_hal_mqtt.paused = true;
 #endif
+    // esp-mqtt reports no event for a local stop.
+    hal_mqtt_dispatch_disconnected();
+}
+
+void hal_mqtt_resume(void) {
+    g_hal_mqtt.paused = false;
+}
+
+bool hal_mqtt_is_paused(void) {
+    return g_hal_mqtt.paused;
 }
 
 bool hal_mqtt_is_connected(void) {
@@ -453,12 +456,14 @@ hal_mqtt_status_t hal_mqtt_publish(const char* topic, const char* payload, bool 
     if (!hal_mqtt_transport_enabled()) {
         return HAL_MQTT_STATUS_DISABLED;
     }
-    if (!g_hal_mqtt.initialized || g_hal_mqtt.client == NULL) {
-        return HAL_MQTT_STATUS_NOT_INITIALIZED;
+    hal_mqtt_status_t status = HAL_MQTT_STATUS_NOT_INITIALIZED;
+    hal_mqtt_client_lock();
+    if (g_hal_mqtt.client != NULL) {
+        const int message_id = esp_mqtt_client_publish(g_hal_mqtt.client, topic, payload, 0, qos, retain ? 1 : 0);
+        status = (message_id >= 0) ? HAL_MQTT_STATUS_OK : HAL_MQTT_STATUS_FAILED;
     }
-
-    const int message_id = esp_mqtt_client_publish(g_hal_mqtt.client, topic, payload, 0, qos, retain ? 1 : 0);
-    return (message_id >= 0) ? HAL_MQTT_STATUS_OK : HAL_MQTT_STATUS_FAILED;
+    hal_mqtt_client_unlock();
+    return status;
 #else
     (void)retain;
     return HAL_MQTT_STATUS_OK;

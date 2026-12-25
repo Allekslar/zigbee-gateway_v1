@@ -27,11 +27,30 @@ namespace service {
 // any concrete HTTP server type so it is host-testable without one.
 
 inline constexpr const char* kSessionCookieName = "zgw_session";  // plan #14, exact name
-inline constexpr const char* kSessionCookiePath = "/api/v1";      // plan #14, exact path
+// DELIBERATE DEVIATION from plan #14's literal "Path=/api/v1".
+//
+// The plan text was written when /api/v1 was to be the only authenticated
+// surface. It is not: the legacy /api/* routes are now registered through
+// the same authentication wrapper in production (they were previously
+// reachable with no session at all, which real hardware confirmed -- GET
+// /api/devices, /api/network and /api/config each returned live gateway
+// data without a cookie, and the bundled Web UI talks exclusively to that
+// surface). A cookie scoped to /api/v1 is simply never sent to /api/*, so
+// keeping the literal path would leave the admin UI authenticated and
+// permanently unusable.
+//
+// /api is the narrowest scope that covers every authenticated route. It
+// still keeps the cookie off the static assets (/, /app.js, /style.css)
+// and off any future non-API path, which is what the attribute is for.
+//
+// Revert to "/api/v1" once plan #6 migrates the Web UI onto the v1
+// contract and plan #7/#8 retire the legacy surface -- at that point the
+// narrower scope costs nothing again.
+inline constexpr const char* kSessionCookiePath = "/api";
 
-// Builds the exact Set-Cookie header value plan #14 names:
-// "zgw_session=<session_id_hex>; Secure; HttpOnly; SameSite=Strict;
-// Path=/api/v1". Returns false (out untouched) if `session_id_hex` is
+// Builds the Set-Cookie header value: "zgw_session=<session_id_hex>;
+// Secure; HttpOnly; SameSite=Strict; Path=<kSessionCookiePath>" -- plan
+// #14's attributes exactly, with the path scope noted above. Returns false (out untouched) if `session_id_hex` is
 // null/empty or `out_capacity` is too small for the formatted header.
 bool build_session_cookie_header(const char* session_id_hex, char* out, uint32_t out_capacity) noexcept;
 

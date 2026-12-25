@@ -708,6 +708,43 @@ target_link_libraries(test_mqtt_status_runtime_feed PRIVATE service_host)
 zg_apply_component_compile_policy(test_mqtt_status_runtime_feed)
 add_test(NAME test_mqtt_status_runtime_feed COMMAND test_mqtt_status_runtime_feed)
 
+add_executable(test_mqtt_resilience
+    test_mqtt_resilience.cpp
+    ../../components/mqtt_bridge/mqtt_bridge.cpp
+    ../../components/mqtt_bridge/mqtt_device_sync.cpp
+    ../../components/mqtt_bridge/mqtt_topics.cpp
+    ../../components/mqtt_bridge/mqtt_topics_v1.cpp
+    ../../components/mqtt_bridge/mqtt_serializer.cpp
+    ../../components/mqtt_bridge/mqtt_serializer_v1.cpp
+    ../../components/mqtt_bridge/mqtt_discovery.cpp
+)
+target_include_directories(test_mqtt_resilience PRIVATE
+    ../../components/mqtt_bridge/include
+    ../../components/service/include
+    ../../components/core/include
+    ../../components/app_hal/include
+    ../../components/common/include
+)
+target_compile_definitions(test_mqtt_resilience PRIVATE MQTT_BRIDGE_TEST_HOOKS=1)
+target_link_libraries(test_mqtt_resilience PRIVATE service_host)
+zg_apply_component_compile_policy(test_mqtt_resilience)
+add_test(NAME test_mqtt_resilience COMMAND test_mqtt_resilience)
+
+add_executable(test_legacy_routes_auth
+    test_legacy_routes_auth.cpp
+    ../../components/web_ui/web_route_auth_dispatch.cpp
+    ../../components/web_ui/web_handlers_device.cpp
+    ../../components/web_ui/web_handlers_network.cpp
+    ../../components/web_ui/web_handlers_config.cpp
+    ../../components/web_ui/web_handlers_ota.cpp
+    ../../components/web_ui/web_handlers_rcp.cpp
+)
+target_compile_definitions(test_legacy_routes_auth PRIVATE CONFIG_ZGW_PRODUCTION_PROFILE=1)
+target_compile_options(test_legacy_routes_auth PRIVATE -include ${CMAKE_CURRENT_LIST_DIR}/legacy_routes_host_shim.hpp)
+target_link_libraries(test_legacy_routes_auth PRIVATE service_host web_ui_host)
+zg_apply_component_compile_policy(test_legacy_routes_auth)
+add_test(NAME test_legacy_routes_auth COMMAND test_legacy_routes_auth)
+
 add_executable(test_matter_bridge
     test_matter_bridge.cpp
     ../../components/matter_bridge/matter_bridge.cpp

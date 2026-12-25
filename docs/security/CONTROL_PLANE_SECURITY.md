@@ -23,7 +23,7 @@ accessor consumed by provisioning, Web parsing, rate limiting and audit
 storage."* This document's Section 2.1 is exactly that foundation --
 nothing else in S6 has started yet.
 
-## 2. What is implemented and verified (sub-slices 1-13: security invariants/bounded tunables/typed accessor, provisioning AP secret generation, provisioning-credentials remainder, session store + cookie/CSRF/CORS policy, production HTTPS listener, production mDNS host derivation, gateway identity self-consistency verification, TLS certificate chain/SAN/expiry/key validation, central authorization middleware + capability taxonomy + login/logout/session, physical-presence grant primitive, auth/password + provisioning/enroll + factory-reset policy stub, real button-to-grant wiring with HIL confirmation, certificate rotation active-slot state machine + bounded self-test + route (compile/link-verified, HIL pending) -- plan #1-23 in full; plus a live HIL round that found and fixed four real boot-time task/stack defects, then two separate `.bss` starvation bugs that had been blocking Wi-Fi association and every TLS session, ending in the first authenticated control-plane exercise on real hardware -- a complete administrator enrollment and login, Sections 2.16-2.18; the certificate-rotation route answered `401 unauthenticated` over the network but a full authenticated rotation is still not driven)
+## 2. What is implemented and verified (sub-slices 1-13: security invariants/bounded tunables/typed accessor, provisioning AP secret generation, provisioning-credentials remainder, session store + cookie/CSRF/CORS policy, production HTTPS listener, production mDNS host derivation, gateway identity self-consistency verification, TLS certificate chain/SAN/expiry/key validation, central authorization middleware + capability taxonomy + login/logout/session, physical-presence grant primitive, auth/password + provisioning/enroll + factory-reset policy stub, real button-to-grant wiring with HIL confirmation, certificate rotation active-slot state machine + bounded self-test + route (compile/link-verified, HIL pending) -- plan #1-23 in full; plus a live HIL round that found and fixed four real boot-time task/stack defects, then two separate `.bss` starvation bugs that had been blocking Wi-Fi association and every TLS session, ending in the first authenticated control-plane exercise on real hardware -- a complete administrator enrollment and login, Sections 2.16-2.18; the certificate-rotation route answered `401 unauthenticated` over the network but a full authenticated rotation is still not driven; and Section 2.19, which closed a full authentication bypass -- the 19 legacy `/api/*` routes were registered with no authentication at all in production, and the bundled Web UI used exclusively that surface)
 
 ### 2.1 `main/Kconfig.projbuild`'s new "Security" submenu + `security_bounds.hpp`/`.cpp`
 
@@ -1873,6 +1873,81 @@ hypothesis is untested**. An earlier reading in this investigation
 declared TLS stable on a 6/6 sample; that is superseded.
 
 Evidence: `implementation-evidence/S6-cert-rotation-hil-round-stack-and-heap-fixes.json`.
+
+### 2.19 The legacy `/api/*` surface had no authentication, and the Web UI used only it
+
+This is the most serious defect this stage has found, and it had been open
+since the control plane was first built.
+
+Two route families are registered on the same production HTTPS listener:
+
+| Family | Registration | Authentication |
+|---|---|---|
+| `/api/v1/*` (20 routes) | `register_authenticated_uri_handler_v1()` | session + CSRF + capability |
+| `/api/*` (19 routes) | bare `httpd_register_uri_handler()` | **none** |
+
+`register_web_routes()` is called unconditionally in `WebServer::start()`,
+before the `#if CONFIG_ZGW_PRODUCTION_PROFILE` block that adds the v1
+family, so the unauthenticated family was live on the production listener.
+Confirmed against real hardware with no cookie present:
+
+```
+GET /api/devices  -> 200 {"revision":3,"device_count":0,...}
+GET /api/network  -> 200 {"revision":3,"connected":true,...}
+GET /api/config   -> 200 {"revision":3,"last_command_status":0,...}
+```
+
+The bundled Web UI called **only** that family -- all eleven of its
+endpoints. Every control this stage built (Section 2.6 sessions, 2.11
+capabilities, 2.12/2.14 physical presence, 2.18 enrollment) was therefore
+bypassed by the interface the device itself serves. An unauthenticated
+caller on the network could toggle, commission and remove devices, change
+Wi-Fi credentials and start an OTA. Found because an incognito window
+reached the admin UI without a password.
+
+**The gap was known, but filed as the wrong kind of problem.**
+`docs/architecture/HTTP_API_V1.md` Section 4.1 tracks legacy mutations
+returning `410 Gone` in production (plan #7/#8) as an API-versioning
+deferral. Nothing anywhere recorded that, until then, the surface was
+unauthenticated in production.
+
+**The fix.** `register_profile_scoped_uri_handler()`
+(`web_route_auth_dispatch.hpp`) routes the legacy family through the same
+wrapper as v1 when `CONFIG_ZGW_PRODUCTION_PROFILE` is set, each route
+declaring its own capability -- `kReadStatus` for reads,
+`kControlDevice`/`kCommissionDevice`/`kRemoveDevice` for the device
+actions, `kManageNetwork` for network and configuration writes,
+`kFirmwareAdmin` for OTA, `kRcpAdmin` for RCP update. Development keeps
+the bare registration deliberately: it serves plain HTTP, where a
+`Secure` session cookie cannot exist at all (Section 2.6), so gating it
+would make development impossible rather than safer.
+`kMaxAuthenticatedRoutes` rose from 24 to 48 to hold both families.
+
+**The Web UI gained authentication.** It renders nothing until
+`GET /api/v1/auth/session` confirms a session, offers a password form
+otherwise, and attaches `X-CSRF-Token` to every non-GET from the single
+request helper all its traffic already passed through. Static assets stay
+public by necessity -- the UI has to load in order to present a login.
+
+**One deliberate deviation from plan #14.** `kSessionCookiePath` was
+`"/api/v1"`, annotated "plan #14, exact path". A cookie scoped there is
+never sent to `/api/*`, so the newly-authenticated legacy routes would
+have been authenticated and permanently unreachable. It is now `"/api"`:
+still the narrowest scope covering every authenticated route, still never
+sent to static assets or any non-API path. The reasoning is recorded at
+the constant itself, together with the condition for reverting it -- plan
+#6 migrating the UI onto v1 and #7/#8 retiring the legacy surface, after
+which the narrower scope costs nothing again.
+
+**Verified on hardware:** legacy routes return 401 with no session and 200
+with one; `POST` without `X-CSRF-Token` returns 403 and with CSRF plus
+Origin returns 200; static assets return 200 throughout.
+
+Full narrative, including the resource defects that had to be fixed before
+the UI was usable at all and two self-inflicted bugs found along the way:
+[`docs/process/POSTMORTEM_WEB_UI_UNREACHABLE.md`](../process/POSTMORTEM_WEB_UI_UNREACHABLE.md).
+
+Evidence: `implementation-evidence/S6-legacy-route-authentication-and-web-ui-login.json`.
 
 ## 3. What is explicitly deferred
 

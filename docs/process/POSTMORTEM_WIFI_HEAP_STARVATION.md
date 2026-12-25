@@ -11,6 +11,11 @@
 
 ---
 
+> **Sequel:** this post-mortem ends with the control plane answering its first
+> request over the network. Making the admin UI actually *usable* -- and
+> discovering that it had no authentication -- is
+> [`POSTMORTEM_WEB_UI_UNREACHABLE.md`](POSTMORTEM_WEB_UI_UNREACHABLE.md).
+
 ## 1. Summary
 
 A Wi-Fi station that never associated, a SoftAP that crashed on startup, and a
@@ -204,10 +209,10 @@ Deliberate properties:
   competed with the TLS session allocations of Section 6.4, and 192 was in any
   case the theoretical worst case (`kServiceMaxDevices * 3`, every device
   publishing three topics in one pass) rather than a realistic one. At 48,
-  overflow stops being an error and becomes an expected condition, so
-  `sync_snapshot()` now **withholds its cache commit** when the queue
-  overflowed (`cache_initialized_ = false`) — the next pass republishes
-  whatever was dropped. The cost of a burst larger than the queue is extra
+  overflow stops being an error and becomes an expected condition. (The first
+  version discarded the whole pass on overflow and therefore never converged
+  with nine or more devices; `sync_snapshot()` now commits the devices that fit
+  and carries the rest over.) The cost of a burst larger than the queue is extra
   latency, not a lost publication.
 - **Allocation is also attempted lazily from the two staging paths.** This is
   what keeps every existing host test working unmodified, since many call

@@ -130,10 +130,46 @@
     setDebug("unhandled rejection " + reason);
   });
 
+  // Session state for the v1 control plane. The legacy /api/* surface this
+  // UI calls is authenticated in production exactly like the v1 routes, so
+  // every mutation needs the CSRF token that GET /api/v1/auth/session
+  // hands out alongside the session cookie.
+  let csrfToken = "";
+  let sessionActive = false;
+
+  // Sessions end while the page is open (timeout, device restart), and signing
+  // in from another tab replaces the CSRF token.
   async function requestJson(url, options) {
+    try {
+      return await sendJson(url, options);
+    } catch (error) {
+      if (url.indexOf("/api/v1/auth/") === 0) {
+        throw error;
+      }
+      if (error && error.status === 401 && sessionActive) {
+        showLogin("Your session has ended. Sign in again.", false);
+      }
+      if (error && error.message === "csrf_or_origin_invalid") {
+        const session = await sendJson("/api/v1/auth/session");
+        const token = String(withDefault(session && session.csrf_token, ""));
+        if (token === csrfToken) {
+          throw new Error("request refused: open the gateway by its .local name, not by IP address");
+        }
+        csrfToken = token;
+        return await sendJson(url, options);
+      }
+      throw error;
+    }
+  }
+
+  async function sendJson(url, options) {
     log("request:start", url, options && options.method ? options.method : "GET");
     setDebug("request:start " + String(options && options.method ? options.method : "GET") + " " + url);
-    const requestOptions = Object.assign({ cache: "no-store" }, options || {});
+    const requestOptions = Object.assign({ cache: "no-store", credentials: "same-origin" }, options || {});
+    const requestMethod = String(requestOptions.method || "GET").toUpperCase();
+    if (requestMethod !== "GET" && csrfToken) {
+      requestOptions.headers = Object.assign({}, requestOptions.headers || {}, { "X-CSRF-Token": csrfToken });
+    }
     const timeoutCandidate = Number(withDefault(requestOptions.timeoutMs, defaultHttpTimeoutMs));
     const timeoutMs = Number.isFinite(timeoutCandidate) && timeoutCandidate > 0 ? timeoutCandidate : defaultHttpTimeoutMs;
     delete requestOptions.timeoutMs;
@@ -527,7 +563,7 @@
         devicesLoadInFlight = false;
         devicesLoadInFlightSince = 0;
       }
-      if (scanInFlight) {
+      if (scanInFlight || !sessionActive) {
         return;
       }
       loadDevices().catch(function (error) {
@@ -615,6 +651,15 @@
     setDebug("loadCredentialsStatus ok");
   }
 
+  function escapeHtml(value) {
+    return String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
   function renderScanResult(data) {
     const networks = Array.isArray(data.networks) ? data.networks : [];
     if (networks.length === 0) {
@@ -625,13 +670,14 @@
     ui.wifiScanBody.innerHTML = networks
       .map(function (net) {
         const ssid = String(net.ssid || "");
-        const safeSsid = ssid.replace(/"/g, "&quot;");
+        // Anyone in radio range chooses this text.
+        const safeSsid = escapeHtml(ssid);
         return (
           "<tr data-ssid=\"" +
           safeSsid +
           "\">" +
           "<td>" +
-          ssid +
+          safeSsid +
           "</td>" +
           "<td>" +
               String(withDefault(net.rssi, "-")) +
@@ -702,9 +748,28 @@
       { name: "config", run: loadConfig },
       { name: "ota", run: loadOta },
     ];
-    const settled = await Promise.allSettled(tasks.map(function (task) {
-      return task.run();
-    }));
+    // Sequential, NOT Promise.allSettled over the whole list.
+    //
+    // Firing these in parallel makes the browser open a separate connection
+    // per request, and each one costs a full TLS handshake -- measured at
+    // ~0.4s on this device, performed one at a time by the single HTTPS
+    // server task. Five at once therefore spend seconds queueing before the
+    // last even starts, and the 4s per-request timeout cancelled most of
+    // them (visible in the browser as `network`, `status`, `config` and
+    // `ota` all cancelled at exactly 4.00s).
+    //
+    // Run in sequence and the browser reuses one kept-alive connection for
+    // all of them: one handshake instead of five. Measured end to end at
+    // roughly one second for the whole set, against several seconds and
+    // partial failure when parallel.
+    const settled = [];
+    for (const task of tasks) {
+      try {
+        settled.push({ status: "fulfilled", value: await task.run() });
+      } catch (error) {
+        settled.push({ status: "rejected", reason: error });
+      }
+    }
     const failed = settled
       .map(function (entry, index) {
         return { entry: entry, name: tasks[index].name };
@@ -1151,8 +1216,150 @@
     submitDevicePower(shortAddr, nextPower);
   });
 
+  const loginGate = byId("login-gate");
+  const loginForm = byId("login-form");
+  const loginPassword = byId("login-password");
+  const loginSubmit = byId("login-submit");
+  const loginMessage = byId("login-message");
+  const appRoot = byId("app-root");
+  let appStarted = false;
+
+  function showLogin(message, isError) {
+    sessionActive = false;
+    csrfToken = "";
+    if (loginMessage) {
+      loginMessage.textContent = message;
+      loginMessage.classList.toggle("error", Boolean(isError));
+    }
+    if (loginGate) {
+      loginGate.hidden = false;
+    }
+    if (appRoot) {
+      appRoot.hidden = true;
+    }
+    if (loginPassword) {
+      loginPassword.focus();
+    }
+  }
+
+  function startApp() {
+    sessionActive = true;
+    if (loginGate) {
+      loginGate.hidden = true;
+    }
+    if (appRoot) {
+      appRoot.hidden = false;
+    }
+    if (appStarted) {
+      refreshAll();
+      return;
+    }
+    appStarted = true;
+    log("session established");
+    ensureDeviceListPolling();
+    refreshAll();
+  }
+
+  function delay(ms) {
+    return new Promise(function (resolve) {
+      window.setTimeout(resolve, ms);
+    });
+  }
+
+  // Single entry point: the UI shows nothing until the device confirms a
+  // session.
+  //
+  // The three outcomes must be told apart, because they look identical to
+  // a user otherwise. A 401 is the normal not-signed-in path. A 404 means
+  // the development profile, where the v1 auth routes do not exist. Any
+  // other failure is the connection itself -- this device drops a small
+  // fraction of TLS handshakes under load, and treating that as "not
+  // signed in" silently threw the user back to the password prompt right
+  // after a successful sign-in, which reads as the password having been
+  // ignored. Those get retried, and if they keep failing they say so.
+  async function bootstrapSession() {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const session = await requestJson("/api/v1/auth/session");
+        csrfToken = String(withDefault(session && session.csrf_token, ""));
+        startApp();
+        return true;
+      } catch (error) {
+        const status = error && error.status;
+        if (status === 401) {
+          showLogin("Sign in to continue.", false);
+          return false;
+        }
+        if (status === 404) {
+          log("auth routes absent, continuing without a session");
+          startApp();
+          return true;
+        }
+        log("session check failed, attempt", attempt + 1, error && error.message);
+        if (attempt < 3) {
+          await delay(600);
+        }
+      }
+    }
+    showLogin("Could not reach the gateway. Retrying...", true);
+    window.setTimeout(bootstrapSession, 2000);
+    return false;
+  }
+
+  bind(loginForm, "submit", async function (event) {
+    event.preventDefault();
+    const password = loginPassword ? loginPassword.value : "";
+    if (!password) {
+      showLogin("Enter the administrator password.", true);
+      return;
+    }
+    if (loginSubmit) {
+      loginSubmit.disabled = true;
+    }
+    try {
+      // Same reasoning as bootstrapSession(): a dropped handshake must not
+      // be reported as a rejected password.
+      let signedIn = false;
+      let lastError = null;
+      for (let attempt = 0; attempt < 3 && !signedIn; attempt += 1) {
+        try {
+          await requestJson("/api/v1/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: password }),
+          });
+          signedIn = true;
+        } catch (error) {
+          lastError = error;
+          if (error && error.status === 401) {
+            break;
+          }
+          if (attempt < 2) {
+            await delay(600);
+          }
+        }
+      }
+      if (!signedIn) {
+        throw lastError || new Error("sign-in failed");
+      }
+      if (loginPassword) {
+        loginPassword.value = "";
+      }
+      await bootstrapSession();
+    } catch (error) {
+      const status = error && error.status;
+      const reason = error && error.message ? error.message : "sign-in failed";
+      showLogin(
+        status === 401 ? "Wrong password." : "Sign-in failed (connection): " + reason,
+        true);
+    } finally {
+      if (loginSubmit) {
+        loginSubmit.disabled = false;
+      }
+    }
+  });
+
   log("ui initialized");
   setDebug("ui initialized");
-  ensureDeviceListPolling();
-  refreshAll();
+  bootstrapSession();
 })();

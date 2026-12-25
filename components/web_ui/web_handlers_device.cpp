@@ -3,6 +3,9 @@
 
 #include "web_routes.hpp"
 
+#include "capability.hpp"
+#include "web_route_auth_dispatch.hpp"
+
 #include <inttypes.h>
 #include <cstddef>
 #include <cstdio>
@@ -404,19 +407,19 @@ bool register_device_routes(void* server_handle, WebRouteContext* context) noexc
     device_remove_post_uri.user_ctx = context;
 
     auto handle = static_cast<httpd_handle_t>(server_handle);
-    if (httpd_register_uri_handler(handle, &devices_get_uri) != ESP_OK) {
+    if (!register_profile_scoped_uri_handler(handle, devices_get_uri, service::Capability::kReadStatus)) {
         return false;
     }
 
-    if (httpd_register_uri_handler(handle, &device_power_post_uri) != ESP_OK) {
+    if (!register_profile_scoped_uri_handler(handle, device_power_post_uri, service::Capability::kControlDevice)) {
         return false;
     }
 
-    if (httpd_register_uri_handler(handle, &device_join_post_uri) != ESP_OK) {
+    if (!register_profile_scoped_uri_handler(handle, device_join_post_uri, service::Capability::kCommissionDevice)) {
         return false;
     }
 
-    if (httpd_register_uri_handler(handle, &device_remove_post_uri) != ESP_OK) {
+    if (!register_profile_scoped_uri_handler(handle, device_remove_post_uri, service::Capability::kRemoveDevice)) {
         return false;
     }
 

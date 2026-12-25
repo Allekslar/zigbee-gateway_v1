@@ -119,7 +119,25 @@ httpd_config_t build_base_httpd_config() noexcept {
     config.max_uri_handlers = 56;
     // Keep the HTTPD socket ceiling modest so MQTT and other system paths
     // still retain headroom in the tiny ESP32-C6 socket budget.
-    config.max_open_sockets = 4;
+    // Sized for how a browser actually loads this page: it opens up to six
+    // connections per host and holds them keep-alive, so one reload can ask
+    // for more sockets than a page has resources.
+    //
+    // The history matters, because 4 was defended twice on bad evidence.
+    // Raising it to 7 was measured once and appeared to change nothing --
+    // but that test ran while the MQTT bridge was starving the heap
+    // (retrying forever against a rejecting broker), so every configuration
+    // failed equally and the socket count could not show its effect. With
+    // that fixed, the limit became visible and measurable: an 8-way
+    // parallel burst took 14-30 seconds at 4 sockets, which is exactly the
+    // "reload hangs for 10-15 seconds" a real browser showed.
+    //
+    // The ceiling is memory, not the socket table: at 8 the device started
+    // failing handshakes with mbedtls_ssl_setup -0x7F00 (ALLOC_FAILED),
+    // trading socket starvation for heap starvation. 6 is the measured
+    // point where a browser's parallelism fits and TLS sessions still get
+    // their buffers.
+    config.max_open_sockets = 6;
     config.backlog_conn = 8;
     // Devices/network snapshots grew after Phase 3 (OTA + Tuya identity
     // fields), so the 12KB HTTPD stack is no longer sufficient under real
@@ -134,9 +152,16 @@ httpd_config_t build_base_httpd_config() noexcept {
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 5;
     config.send_wait_timeout = 15;
+    // Left disabled: enabling it was tried and the device rejected every
+    // call -- "httpd_sess_delete: error enabling SO_LINGER (109)" (ENOTCONN)
+    // on each close, because by then the peer is already gone. It changed
+    // no measurement and only added log noise.
     config.enable_so_linger = false;
     config.keep_alive_enable = true;
-    config.keep_alive_idle = 5;
+    // TCP keep-alive probes, i.e. how fast sockets of vanished clients are
+    // noticed. A live browser answers them and keeps its connection; those are
+    // reclaimed by lru_purge_enable when a new client needs the slot.
+    config.keep_alive_idle = 1;
     config.keep_alive_interval = 5;
     config.keep_alive_count = 2;
     return config;

@@ -1,0 +1,126 @@
+{
+  "plan_id": "S6",
+  "stage_id": "S6-legacy-route-authentication-and-web-ui-login",
+  "stage_name": "Legacy /api/* authentication, Web UI login gate, and the resource defects that made the admin UI unusable",
+  "note_on_commits": "Work started on canary after PR #57 merged and was committed after the follow-up review of 2026-12-25.",
+  "security_defect_closed": {
+    "id": "LEGACY-API-UNAUTHENTICATED",
+    "severity": "critical -- full authentication bypass of the control plane",
+    "status": "CLOSED, verified on real hardware",
+    "how_found": "A user opened the admin UI in a browser incognito window and was let straight in with no password.",
+    "root_cause": "19 legacy /api/* routes across web_handlers_{device,network,config,ota,rcp}.cpp were registered with a bare httpd_register_uri_handler() -- zero authentication wrappers -- while the 20 /api/v1/* routes went through register_authenticated_uri_handler_v1(). register_web_routes() is called unconditionally in WebServer::start(), before the #if CONFIG_ZGW_PRODUCTION_PROFILE block, so the unauthenticated family was live on the production HTTPS listener.",
+    "impact": "The bundled Web UI calls ONLY the legacy family (all 11 of its endpoints), so every control S6 built -- sessions, CSRF, capabilities, physical presence, admin enrollment -- was bypassed by the interface the device itself serves. An unauthenticated caller on the same network could toggle/commission/remove devices, change Wi-Fi credentials and start an OTA.",
+    "proof_before": "On hardware, no cookie: GET /api/devices -> 200 {\"revision\":3,\"device_count\":0,...}; GET /api/network -> 200 {\"revision\":3,\"connected\":true,...}; GET /api/config -> 200 {\"revision\":3,...}",
+    "proof_after": "Same requests -> 401 {\"schema_version\":1,\"error\":\"unauthenticated\"}. With a session -> 200. POST without X-CSRF-Token -> 403. POST with CSRF + Origin -> 200. Static assets (/, /app.js, /style.css) -> 200 throughout, by necessity.",
+    "why_it_was_missed": "The gap was tracked in docs/architecture/HTTP_API_V1.md Section 4.1 as an API-versioning deferral (legacy mutations should return 410 Gone in production, plan #7/#8). Nothing recorded that the surface was UNAUTHENTICATED in production in the meantime. A grep for legacy + auth/unauth/bypass across the security documentation returned nothing.",
+    "fix": "New register_profile_scoped_uri_handler() routes the legacy family through the same wrapper as v1 under CONFIG_ZGW_PRODUCTION_PROFILE, each route declaring its own capability (kReadStatus, kControlDevice, kCommissionDevice, kRemoveDevice, kManageNetwork, kFirmwareAdmin, kRcpAdmin). Development keeps the bare registration deliberately -- it serves plain HTTP where a Secure session cookie cannot exist. kMaxAuthenticatedRoutes raised 24 -> 48."
+  },
+  "deliberate_plan_deviation": {
+    "what": "kSessionCookiePath changed from \"/api/v1\" to \"/api\" in components/service/include/session_security_policy.hpp.",
+    "plan_text": "The constant carried the annotation \"plan #14, exact path\".",
+    "why": "A cookie scoped to /api/v1 is never sent to /api/*, so the newly-authenticated legacy routes would have been authenticated and permanently unreachable -- the admin UI would have been secure and unusable. /api is the narrowest scope covering every authenticated route; the cookie is still never sent to static assets or any non-API path.",
+    "authorisation": "Raised explicitly with the user before changing it, with the alternative (migrating the Web UI onto /api/v1 first) presented alongside. The user chose to widen the path.",
+    "revert_condition": "Restore \"/api/v1\" once plan #6 migrates the Web UI onto the v1 contract and plan #7/#8 retire the legacy surface. Recorded at the constant itself.",
+    "tests_updated": "test/host/test_session_security_policy.cpp expectations updated to Path=/api."
+  },
+  "web_ui_authentication": {
+    "what": "The bundled admin UI had no authentication of any kind -- no login screen, no session handling, no CSRF.",
+    "added": "A login gate that renders nothing until GET /api/v1/auth/session confirms a session; a password form otherwise; X-CSRF-Token attached to every non-GET from requestJson(), the single helper all UI traffic already passed through; credentials: same-origin so the session cookie is sent.",
+    "resilience": "Both the login POST and the session bootstrap retry on connection failures and distinguish three outcomes: 401 (wrong password), 404 (development profile, v1 auth routes absent), and transport failure. Conflating the third with the first silently returned the user to the password prompt right after a successful sign-in, which read as the password being ignored.",
+    "files": [
+      "components/web_ui/assets/index.html",
+      "components/web_ui/assets/app.js",
+      "components/web_ui/assets/style.css"
+    ]
+  },
+  "resource_defects_fixed": [
+    {
+      "id": "MQTT-HOLDS-HEAP-WHILE-FAILING",
+      "symptom": "A browser-shaped parallel page load returned 1 of 20 resources while the same requests issued sequentially returned 20 of 20. Wi-Fi driver logged \"m f null\" (malloc failed) x13.",
+      "root_cause": "CONFIG_ZGW_MQTT_USERNAME/_PASSWORD were empty against a broker requiring authentication, so every connect was refused. MqttBridge::start() had already reported success and claimed its ~21KB publication queue; the esp-mqtt client, task and transport buffers stayed resident; the bridge retried every 45s forever, holding all of it. Nothing was left for concurrent TLS handshakes.",
+      "isolation": "Skipping g_mqtt.start() as a two-line diagnostic: 1/20 -> 20/20 in one flash.",
+      "fixes": [
+        "Publication queue tied to the transport, not to start(): claimed in handle_transport_connected(), released in handle_transport_disconnected(). Success of start() was never evidence a broker existed.",
+        "Circuit breaker kMqttMaxConsecutiveConnectFailures (2) suspends the transport after repeated failures and releases the client's resources.",
+        "ZGW_MQTT_RECONNECT_TIMEOUT_MS default 45000 -> 5000. This value governs how long memory is held before the breaker can act, not just reconnection speed."
+      ],
+      "self_inflicted_bug_in_the_fix": "The first circuit breaker did not work and its log said it had: esp-mqtt refuses esp_mqtt_client_stop() from inside its own event callback (\"Client cannot be stopped from MQTT task\"), so both release calls failed silently under a log line announcing success. The callback now raises a flag and the bridge worker task performs the release, logging the actual result of both calls.",
+      "progression": "1/20 (5%) -> 17/32 (queue fix) -> ~75% (breaker, not yet firing) -> 33/40 (breaker fixed) -> 46/48 cold boot, 98/100 soak (backoff shortened)."
+    },
+    {
+      "id": "TLS-HEAP-FRAGMENTATION",
+      "symptom": "Reloading the page within 2-3 seconds hung for 10-15 seconds. Raising max_open_sockets 4 -> 8 made it worse, with mbedtls_ssl_setup -0x7F00 (ALLOC_FAILED).",
+      "finding": "A temporary heap probe disproved the leak theory and found the real constraint: idle free=52140 largest-block=32768; at peak free=11388 largest-block=1504; memory returned to ~52140 after every burst. No leak -- but at peak no contiguous block existed for a handshake buffer even though 11KB was free. Raising the socket count bought more fragmentation.",
+      "fix": "CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN 8192 -> 4096 -> 2048, plus MBEDTLS_DYNAMIC_BUFFER / DYNAMIC_FREE_PEER_CERT / DYNAMIC_FREE_CONFIG_DATA. max_open_sockets settled at 6; keep_alive_idle 5 -> 1 so a quick reload finds sockets free.",
+      "hard_bound": "2048 matches the largest request this server accepts (CONFIG_HTTPD_MAX_REQ_HDR_LEN 1024, JSON bodies capped at 2048 by the security bounds). Raising the JSON cap requires raising this too.",
+      "result": "Worst-case page load 13.2s -> 4.3s.",
+      "rejected_change": "enable_so_linger was tried and reverted: the device rejected every call (\"httpd_sess_delete: error enabling SO_LINGER (109)\", ENOTCONN) and no measurement changed."
+    }
+  ],
+  "throughput_ceiling": {
+    "measurement": "One TLS handshake costs ~0.4s on this device (connect 0.005s, tls 0.38s, total 0.49s), performed one at a time by the single HTTPS server task.",
+    "consequences": [
+      "One page over one reused connection: ~1s.",
+      "One page over five separate connections: ~2s, five handshakes deep.",
+      "Reloading faster than roughly every 2s exceeds capacity; requests queue and the client's own timeout cancels them."
+    ],
+    "correction_notice": "Several earlier measurements in this round used an eight-request parallel burst, roughly three times what loading this page actually costs. Those were overload tests, not defect reports, and were briefly reported as if they showed a defect."
+  },
+  "ui_design_defect": {
+    "what": "refreshAll() issued its five API calls with Promise.allSettled, i.e. in parallel.",
+    "why_it_was_wrong": "The browser opened a connection per request, each needing its own ~0.4s handshake serialized on the device. Most were cancelled at exactly 4.00s by the UI's own poll timeout -- visible in the browser network panel as network/status/config/ota all cancelled together.",
+    "fix": "Run them in sequence so the browser reuses one kept-alive connection: one handshake instead of five.",
+    "measured": "Parallel: >4s, 1-2 of 5 succeeding. Sequential: ~950ms, 5 of 5.",
+    "principle": "Parallelism helps when the bottleneck is latency. Here the bottleneck was a serialized, expensive handshake, so concurrency was strictly worse."
+  },
+  "self_inflicted_defects": [
+    {
+      "id": "INVERTED-RETURN-CHECK",
+      "what": "A scripted edit replaced httpd_register_uri_handler(handle, &x) with a bool-returning helper but left the surrounding `!= ESP_OK` comparison. ESP_OK is 0, so success (true != 0) returned failure and the web server refused to start.",
+      "cost": "Three flash cycles. The helper's own failure log never fired because registration was in fact succeeding, which pointed the search in the wrong direction.",
+      "found_by": "Per-route-group logging added to web_routes.cpp, which named the failing group in one boot. That logging was kept."
+    },
+    {
+      "id": "CSS-SPECIFICITY-HIDES-NOTHING",
+      "what": "`.login-gate { display: flex }` outranks the user agent's `[hidden] { display: none }`, so setting element.hidden = true had no visual effect. The login overlay stayed on screen over a fully working, signed-in application.",
+      "evidence": "The user's browser network panel showed login 200, session 200, devices 200, network 200, config 200 -- the app was running and polling behind the overlay.",
+      "fix": "Explicit `.login-gate[hidden], #app-root[hidden] { display: none; }`",
+      "lesson": "No server-side check could have caught this. It was found from a user's screenshot."
+    }
+  ],
+  "additional_defect_found": {
+    "what": "CONFIG_ZGW_MQTT_TRANSPORT_ENABLED=n did not compile: build_transport_config() in mqtt_bridge.cpp referenced CONFIG_ZGW_MQTT_BROKER_URI/_CLIENT_ID/_KEEPALIVE_SEC/_NETWORK_TIMEOUT_MS unguarded, and those symbols only exist when the transport is enabled.",
+    "impact": "The documented way to disable MQTT did not work at all.",
+    "fix": "Fallback definitions under #if !defined(CONFIG_ZGW_MQTT_TRANSPORT_ENABLED). Verified by a full separate build with the switch off."
+  },
+  "verification": [
+    "Page load, browser pattern (5 resources over a reused connection), reload every 2s: 0.5-1.1s, worst 1096ms.",
+    "refreshAll(): 5 of 5 in ~950ms, no cancellations.",
+    "Legacy routes: 401 without session, 200 with; POST 403 without CSRF, 200 with CSRF + Origin.",
+    "Static assets 200 throughout.",
+    "109/109 host tests under ASan + UBSan, zero leaks.",
+    "Real idf.py build clean on production + Flash Encryption, and clean with CONFIG_ZGW_MQTT_TRANSPORT_ENABLED=n.",
+    "All temporary HIL diagnostics removed and verified absent from app_main.cpp, hal_zigbee.c and web_server.cpp."
+  ],
+  "unresolved": [
+    "The Web UI still talks to the legacy /api/* surface rather than /api/v1/*. Plan #6 (UI migration) and #7/#8 (legacy -> 410 Gone) remain open, and the cookie-path deviation above is scoped to be reverted when they land.",
+    "The certificate-rotation route still has no complete authenticated exercise (see S6-cert-rotation-hil-round-stack-and-heap-fixes.json).",
+    "Rate limiting and audit (plan #28-#31) are not started: /api/v1/auth/login has no lockout or throttle, confirmed empirically during this round by polling an auth route repeatedly without resistance.",
+    "Free heap settles around 52KB with a 32KB largest block. That is the budget every future feature competes for; the boot-stage table in the post-mortem records where it goes."
+  ],
+  "documentation": {
+    "docs/process/POSTMORTEM_WEB_UI_UNREACHABLE.md": "NEW. Full narrative of all five defects, the throughput ceiling, the heap budget by boot stage, and ten lessons.",
+    "docs/security/CONTROL_PLANE_SECURITY.md": "UPDATED. New Section 2.19 covering the authentication bypass, its closure, the Web UI login gate and the cookie-path deviation."
+  },
+  "follow_up_review_2026_12_25": {
+    "status": "Code corrected; host tests pass; NOT verified on hardware",
+    "supersedes": "The circuit-breaker threshold, the 2048-byte TLS bound and the MBEDTLS_DYNAMIC_* claims in resource_defects_fixed. All page-load measurements in this file predate the corrections.",
+    "details": "docs/process/POSTMORTEM_WEB_UI_UNREACHABLE.md Section 10",
+    "hardware_checks_pending": [
+      "page load times and heap with dynamic TLS buffers",
+      "MQTT recovery after a broker restart",
+      "OTA download",
+      "complete certificate rotation"
+    ]
+  }
+}

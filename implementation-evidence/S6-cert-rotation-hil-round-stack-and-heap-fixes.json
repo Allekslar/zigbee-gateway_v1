@@ -157,7 +157,8 @@
       "severity_on_device": "None observed: g_mqtt is a global that outlives the process, so the destructor never runs on the device and the queue is never leaked there. The class was nonetheless incorrect.",
       "fix": "Added ~MqttBridge() calling release_publication_queue(), plus explicitly deleted copy and move constructors/assignment (the atomic members already made the class non-copyable, but an owning raw pointer should say so directly rather than rely on that).",
       "verification": "Host suite rebuilt with CI's exact sanitizer flags: 109/109 passing, 0 leaks. Real idf.py build clean on the production + Flash-Encryption profile after the header change."
-    }
+    },
+    "superseded_2026_12_25": "The overflow_semantics above never converged with nine or more devices. Fixed; see docs/process/POSTMORTEM_WEB_UI_UNREACHABLE.md Section 10."
   },
   "admin_enrollment_hil": {
     "status": "DONE and verified on real hardware",
