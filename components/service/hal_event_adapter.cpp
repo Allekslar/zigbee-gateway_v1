@@ -321,12 +321,7 @@ void wifi_network_down_cb(void* context) noexcept {
         return;
     }
 
-    ServiceRuntime* runtime = static_cast<ServiceRuntime*>(context);
-    core::CoreEvent event{};
-    event.type = core::CoreEventType::kNetworkDown;
-    if (!runtime->post_event(event)) {
-        HAL_ADAPTER_LOGW("Drop kNetworkDown event");
-    }
+    static_cast<ServiceRuntime*>(context)->post_network_down();
 }
 
 void nvs_u32_written_cb(void* context, const char* key, uint32_t value) noexcept {

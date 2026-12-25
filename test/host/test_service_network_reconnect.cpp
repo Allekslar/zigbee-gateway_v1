@@ -21,6 +21,8 @@ int main() {
     service::ServiceRuntime runtime(registry, effect_executor);
 
     assert(runtime.initialize_hal_adapter());
+    assert(runtime.autoconnect_from_saved_credentials() ==  // app_main always does this first
+           service::ServiceRuntime::BootAutoconnectResult::kCredentialsMissing);
 
     
     const char* ssid = "Reconnect_AP";

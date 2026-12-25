@@ -1301,9 +1301,16 @@ bool ServiceRuntime::start_provisioning_ap(const char* ssid, const char* passwor
 }
 
 ServiceRuntime::BootAutoconnectResult ServiceRuntime::autoconnect_from_saved_credentials() noexcept {
-    const BootAutoconnectResult result = connectivity_manager_.autoconnect_from_saved_credentials(*this);
+    const BootAutoconnectResult result = connectivity_manager_.autoconnect_at_boot(*this);
     notify_read_models_from_runtime_stats();
     return result;
+}
+
+void ServiceRuntime::post_network_down() noexcept {
+    core::CoreEvent event{};
+    event.type = core::CoreEventType::kNetworkDown;
+    // Losing this event would leave the gateway "connected" and never retrying.
+    network_down_undelivered_.store(!post_event(event), std::memory_order_release);
 }
 
 bool ServiceRuntime::has_saved_wifi_credentials() noexcept {
@@ -1657,8 +1664,11 @@ std::size_t ServiceRuntime::process_pending() noexcept {
         apply_managers(event);
 
         if (event.type == core::CoreEventType::kNetworkDown) {
-            SR_LOGW("Network down detected, triggering automatic reconnection");
-            (void)autoconnect_from_saved_credentials();
+            // Switching networks at the user's request also reports "down".
+            if (!network_policy_manager_.has_pending_sta_connect()) {
+                SR_LOGW("Network down detected, triggering automatic reconnection");
+                connectivity_manager_.on_network_down(*this);
+            }
         }
 
         core::CoreRegistry::SnapshotRef prev_snapshot{};
@@ -1743,12 +1753,14 @@ std::size_t ServiceRuntime::tick(uint32_t now_ms) noexcept {
     queued += process_pending_sta_connect(now_ms);
     queued += zigbee_lifecycle_coordinator_.process_force_remove_timeouts(*this, now_ms);
 
+    if (network_down_undelivered_.load(std::memory_order_acquire)) {
+        post_network_down();
+    }
+
     CoreReadModel core_snapshot{};
     const bool have_core_snapshot = capture_core_read_model(&core_snapshot);
-    if (have_core_snapshot && !core_snapshot.network_connected &&
-        !network_policy_manager_.has_pending_sta_connect() &&
-        connectivity_manager_.can_attempt_autoconnect(now_ms, kMaxAutoconnectRetries)) {
-        (void)autoconnect_from_saved_credentials();
+    if (have_core_snapshot && !network_policy_manager_.has_pending_sta_connect()) {
+        connectivity_manager_.service_autoconnect(*this, now_ms, core_snapshot.network_connected);
     }
 
     notify_read_models_from_runtime_stats();
