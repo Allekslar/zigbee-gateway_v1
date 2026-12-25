@@ -14,6 +14,10 @@
       <form id="login-form" class="login-card" autocomplete="off">
         <h1>Zigbee Gateway</h1>
         <p id="login-message" class="login-message">Sign in to continue.</p>
+        <p id="address-warning" class="address-warning" hidden>
+          At this address you can only view data. To change settings, control devices or sign out, open
+          <a id="address-link"></a>
+        </p>
         <label for="login-password">Administrator password</label>
         <input id="login-password" type="password" autocomplete="current-password" required />
         <button id="login-submit" type="submit">Sign in</button>

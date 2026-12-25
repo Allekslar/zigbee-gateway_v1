@@ -26,6 +26,10 @@ extern "C" esp_err_t httpd_register_uri_handler(httpd_handle_t handle, const htt
     (void)handle; (void)uri_handler;
     return ESP_OK;
 }
+extern "C" esp_err_t httpd_resp_set_hdr(httpd_req_t*, const char*, const char*) {
+    return ESP_OK;
+}
+
 extern "C" esp_err_t httpd_resp_set_status(httpd_req_t *r, const char *status) {
     (void)r; (void)status;
     return ESP_OK;

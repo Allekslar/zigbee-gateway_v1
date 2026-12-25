@@ -459,3 +459,11 @@ input {
 .login-card button[disabled] { opacity: 0.6; cursor: default; }
 .login-message { margin: 0; font-size: 0.85rem; opacity: 0.85; }
 .login-message.error { color: #ff8f8f; opacity: 1; }
+.address-warning {
+  margin: 0;
+  padding: 0.6rem;
+  border: 1px solid #d9a441;
+  border-radius: 0.3rem;
+  font-size: 0.85rem;
+}
+.address-warning a { color: #8ab8ff; overflow-wrap: anywhere; }

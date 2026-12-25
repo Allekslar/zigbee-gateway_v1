@@ -53,6 +53,12 @@ esp_err_t authenticated_dispatch_trampoline(httpd_req_t* req) {
 
     const service::RouteAuthResult result = authorize_v1_request(req, binding->context, binding->required);
     if (result != service::RouteAuthResult::kAllowed) {
+        // Tells a page opened by IP address which address accepts commands.
+        // Not a secret: mDNS and the certificate carry the same name.
+        const char* const gateway_origin = binding->context->expected_origin;
+        if (gateway_origin != nullptr && gateway_origin[0] != '\0') {
+            (void)httpd_resp_set_hdr(req, "X-Gateway-Origin", gateway_origin);
+        }
         return send_v1_auth_error(req, result);
     }
 
