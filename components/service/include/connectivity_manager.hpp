@@ -37,7 +37,8 @@ public:
     bool zigbee_started() const noexcept;
 
     // Call periodically: keeps trying the saved network while disconnected and
-    // closes the provisioning AP once it is no longer needed.
+    // closes the provisioning AP once it is no longer needed. Once connected, also
+    // retries a Zigbee start that was refused or failed.
     void service_autoconnect(ServiceRuntime& runtime, uint32_t now_ms, bool network_connected) noexcept;
     void clear_autoconnect_backoff(ServiceRuntime& runtime) noexcept;
 
@@ -49,16 +50,22 @@ private:
     bool start_connect(const char* ssid, const char* password, bool wait_for_result) noexcept;
     void schedule_autoconnect(ServiceRuntime& runtime) noexcept;
     void service_provisioning_ap(uint32_t now_ms) noexcept;
+    bool start_zigbee(ServiceRuntime& runtime) noexcept;
+    void retry_zigbee_start(ServiceRuntime& runtime, uint32_t now_ms) noexcept;
 
     uint32_t autoconnect_delay_ms_{kAutoconnectDelayMinMs};
     std::atomic<bool> boot_autoconnect_finished_{false};
     bool autoconnect_attempt_pending_{false};
     uint32_t next_autoconnect_attempt_ms_{0};
     std::atomic<bool> provisioning_ap_open_{false};
+    bool ap_was_open_{false};  // as last seen by service_autoconnect()
     bool ap_close_scheduled_{false};
     uint32_t ap_close_at_ms_{0};
     uint32_t next_ap_check_ms_{0};
     bool zigbee_started_{false};
+    std::atomic<bool> zigbee_start_wanted_{false};  // asked for, but refused or failed
+    bool zigbee_retry_scheduled_{false};
+    uint32_t next_zigbee_retry_ms_{0};
     bool zigbee_start_allowed_{false};
 };
 

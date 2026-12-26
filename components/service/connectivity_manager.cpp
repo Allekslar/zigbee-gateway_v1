@@ -31,6 +31,13 @@ constexpr uint32_t kServiceZigbeePrimaryChannelMask = (1UL << 13);
 constexpr uint8_t kServiceZigbeeMaxChildren = 16U;
 // Retries never stop: the router may come back hours after the gateway did.
 constexpr uint32_t kAutoconnectDelayMaxMs = 60000U;
+// Tries at boot before the provisioning AP opens: the first one often misses a
+// weak or busy router, and the AP would then open for nothing.
+constexpr int kBootConnectAttempts = 3;
+// While the provisioning AP is open, every attempt takes the radio off its
+// channel for seconds, so a phone cannot join then. Leave long quiet periods.
+constexpr uint32_t kProvisioningApRetryDelayMs = 120000U;
+constexpr uint32_t kZigbeeStartRetryDelayMs = 10000U;
 // Once connected, a phone gets this long to rejoin the AP (it moves to the
 // router's channel) and to show the result.
 constexpr uint32_t kProvisioningApIdleCloseMs = 60000U;
@@ -147,7 +154,12 @@ ConnectivityAutoconnectResult ConnectivityManager::autoconnect(
         password[0] = '\0';
     }
 
-    if (!start_connect(ssid, password, wait_for_result)) {
+    bool started = start_connect(ssid, password, wait_for_result);
+    for (int attempt = 1; !started && wait_for_result && attempt < kBootConnectAttempts; ++attempt) {
+        CM_LOGI("Auto-connect: trying again before opening the provisioning AP");
+        started = start_connect(ssid, password, wait_for_result);
+    }
+    if (!started) {
         (void)runtime.stats_.autoconnect_failures.fetch_add(1, std::memory_order_relaxed);
         schedule_autoconnect(runtime);
         CM_LOGW("Auto-connect failed, will retry in %lu ms",
@@ -200,8 +212,12 @@ bool ConnectivityManager::start_connect(
 }
 
 void ConnectivityManager::schedule_autoconnect(ServiceRuntime& runtime) noexcept {
-    const uint32_t delay_ms = autoconnect_delay_ms_;
-    autoconnect_delay_ms_ = delay_ms >= kAutoconnectDelayMaxMs / 2U ? kAutoconnectDelayMaxMs : delay_ms * 2U;
+    uint32_t delay_ms = autoconnect_delay_ms_;
+    if (provisioning_ap_open_.load(std::memory_order_acquire)) {
+        delay_ms = kProvisioningApRetryDelayMs;
+    } else {
+        autoconnect_delay_ms_ = delay_ms >= kAutoconnectDelayMaxMs / 2U ? kAutoconnectDelayMaxMs : delay_ms * 2U;
+    }
     // Counted from now, not from the start of an attempt that took seconds.
     const uint32_t at_ms = runtime.monotonic_now_ms() + delay_ms;
     next_autoconnect_attempt_ms_ = at_ms == 0U ? 1U : at_ms;  // 0 means "not scheduled"
@@ -218,11 +234,39 @@ void ConnectivityManager::mark_wifi_credentials_available() noexcept {
 }
 
 bool ConnectivityManager::ensure_zigbee_started(ServiceRuntime& runtime) noexcept {
+    const bool started = start_zigbee(runtime);
+    // Set only after the attempt: service_autoconnect() must not start a second one meanwhile.
+    zigbee_start_wanted_.store(!started, std::memory_order_release);
+    return started;
+}
+
+void ConnectivityManager::retry_zigbee_start(ServiceRuntime& runtime, const uint32_t now_ms) noexcept {
+    // An update closes the AP to get its memory: do not take it for Zigbee.
+    if (!zigbee_start_wanted_.load(std::memory_order_acquire) ||
+        provisioning_ap_open_.load(std::memory_order_acquire) || runtime.ota_manager_.has_pending_or_busy()) {
+        return;
+    }
+    if (zigbee_retry_scheduled_ && !is_deadline_reached(now_ms, next_zigbee_retry_ms_)) {
+        return;
+    }
+    zigbee_retry_scheduled_ = true;
+    next_zigbee_retry_ms_ = now_ms + kZigbeeStartRetryDelayMs;
+    (void)ensure_zigbee_started(runtime);
+}
+
+bool ConnectivityManager::start_zigbee(ServiceRuntime& runtime) noexcept {
     if (zigbee_started_) {
         return true;
     }
 
     if (!zigbee_start_allowed_) {
+        return false;
+    }
+
+    if (provisioning_ap_open_.load(std::memory_order_acquire)) {
+        // One radio: with Zigbee running next to the AP, no phone can join it.
+        // service_autoconnect() starts Zigbee once the AP is closed.
+        CM_LOGI("Zigbee start postponed: provisioning AP is open");
         return false;
     }
 
@@ -267,9 +311,16 @@ void ConnectivityManager::service_autoconnect(
             clear_autoconnect_backoff(runtime);
         }
         service_provisioning_ap(now_ms);
+        retry_zigbee_start(runtime, now_ms);
         return;
     }
     ap_close_scheduled_ = false;
+    const bool ap_open = provisioning_ap_open_.load(std::memory_order_acquire);
+    if (ap_open && !ap_was_open_) {
+        // The attempt scheduled before the AP opened would come too soon.
+        schedule_autoconnect(runtime);
+    }
+    ap_was_open_ = ap_open;
     if (next_autoconnect_attempt_ms_ == 0U) {
         // E.g. a connection requested by the user has failed: return to the
         // saved network.

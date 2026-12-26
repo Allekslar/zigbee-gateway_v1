@@ -44,6 +44,37 @@ void test_generate_provisioning_passphrase_rejects_undersized_buffer() {
     assert(!service::generate_provisioning_passphrase(too_small, sizeof(too_small)));
 }
 
+service::ProvisioningSecret make_secret(uint32_t len) {
+    service::ProvisioningSecret secret{};
+    for (uint32_t i = 0; i < len && i < service::kProvisioningSecretMaxBytes; ++i) {
+        secret.bytes[i] = static_cast<uint8_t>(i);
+    }
+    secret.len = len;
+    return secret;
+}
+
+void test_derive_provisioning_passphrase_matches_the_label_script() {
+    // The same values are checked in scripts/test_make_device_label.py; they
+    // were computed with Python's hashlib.
+    char passphrase[service::SecurityBounds::kProvisioningPassphraseBase32Chars + 1U]{};
+    assert(service::derive_provisioning_passphrase(make_secret(16U), passphrase, sizeof(passphrase)));
+    assert(std::strcmp(passphrase, "OGTGNWR7ZHN5GRNK") == 0);
+    assert(service::derive_provisioning_passphrase(make_secret(32U), passphrase, sizeof(passphrase)));
+    assert(std::strcmp(passphrase, "VJ4GKQTPRAECVCB6") == 0);
+    assert(service::derive_provisioning_passphrase(make_secret(64U), passphrase, sizeof(passphrase)));
+    assert(std::strcmp(passphrase, "I5EXYLUNRVZUFWP4") == 0);
+}
+
+void test_derive_provisioning_passphrase_rejects_bad_arguments() {
+    char passphrase[service::SecurityBounds::kProvisioningPassphraseBase32Chars + 1U]{};
+    assert(!service::derive_provisioning_passphrase(make_secret(0U), passphrase, sizeof(passphrase)));
+    assert(!service::derive_provisioning_passphrase(make_secret(15U), passphrase, sizeof(passphrase)));
+    assert(!service::derive_provisioning_passphrase(make_secret(65U), passphrase, sizeof(passphrase)));
+    assert(!service::derive_provisioning_passphrase(make_secret(32U), passphrase, sizeof(passphrase) - 1U));
+    assert(!service::derive_provisioning_passphrase(make_secret(32U), nullptr, sizeof(passphrase)));
+    assert(passphrase[0] == '\0');
+}
+
 void test_generate_random_secret_hex_has_correct_length_and_alphabet() {
     char secret[65]{};
     assert(service::generate_random_secret_hex(32U, secret, sizeof(secret)));
@@ -158,6 +189,8 @@ void test_build_gateway_uri_san_rejects_null_out() {
 }  // namespace
 
 int main() {
+    test_derive_provisioning_passphrase_matches_the_label_script();
+    test_derive_provisioning_passphrase_rejects_bad_arguments();
     test_generate_provisioning_passphrase_has_exact_approved_length();
     test_generate_provisioning_passphrase_only_uses_the_base32_alphabet();
     test_generate_provisioning_passphrase_varies_between_calls();

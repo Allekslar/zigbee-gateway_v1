@@ -117,4 +117,13 @@ SecureStorageWriteResult set_stored_admin_verifier(const AdminVerifierRecord& re
 // state, never the reverse.
 bool admin_credential_exists() noexcept;
 
+// Derives a purpose-bound value from a high-entropy random key:
+// PBKDF2-HMAC-SHA256 with one iteration, `label` as the salt. One iteration is
+// enough only because the key is random; never use this for a password.
+// `out_len` is at most kAdminVerifierHashBytes. Returns false on bad arguments
+// or a crypto failure; `out` must not be used then.
+bool derive_subkey_sha256(
+    const uint8_t* key, uint32_t key_len, const uint8_t label[kAdminVerifierSaltBytes], uint8_t* out,
+    uint32_t out_len) noexcept;
+
 }  // namespace service

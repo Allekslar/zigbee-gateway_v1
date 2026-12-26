@@ -109,12 +109,14 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
     if (event_base == WIFI_EVENT) {
         switch (event_id) {
             case WIFI_EVENT_STA_DISCONNECTED: {
-                if (s_sta_event_group != NULL) {
+                const wifi_event_sta_disconnected_t* disconn = (const wifi_event_sta_disconnected_t*)event_data;
+                // Our own esp_wifi_disconnect() before each attempt reports this
+                // reason. It arrives late and is not the attempt's result.
+                const bool left_by_us = disconn != NULL && disconn->reason == WIFI_REASON_STA_LEAVING;
+                if (s_sta_event_group != NULL && !left_by_us) {
                     xEventGroupSetBits(s_sta_event_group, kStaDisconnectedBit);
                 }
-                if (event_data != NULL) {
-                    const wifi_event_sta_disconnected_t* disconn =
-                        (const wifi_event_sta_disconnected_t*)event_data;
+                if (disconn != NULL) {
                     ESP_LOGW(kTag, "STA disconnected, reason=%u", (unsigned)disconn->reason);
                 } else {
                     ESP_LOGW(kTag, "STA disconnected");
@@ -302,7 +304,11 @@ hal_wifi_status_t hal_wifi_set_mode(hal_wifi_mode_t mode) {
         return HAL_WIFI_STATUS_OK;
     }
 
-    (void)esp_wifi_stop();
+    // Adding the STA side to a running AP needs no stop, which would throw out
+    // everybody joined to the AP.
+    if (current_mode != WIFI_MODE_AP || target_mode != WIFI_MODE_APSTA) {
+        (void)esp_wifi_stop();
+    }
     if (esp_wifi_set_mode(target_mode) != ESP_OK) {
         wifi_ops_unlock();
         return HAL_WIFI_STATUS_ERR;
@@ -450,6 +456,11 @@ hal_wifi_status_t hal_wifi_connect_sta_async(const char* ssid, const char* passw
         wifi_ops_unlock();
         return HAL_WIFI_STATUS_ERR;
     }
+    // Ensure reconnect attempts are deterministic: esp_wifi_connect() while an
+    // STA session is still active often returns "disconnect before connecting
+    // to new ap" and no new GOT_IP event is emitted. Before the new config,
+    // which the driver refuses while an earlier attempt is still running.
+    (void)esp_wifi_disconnect();
     if (esp_wifi_set_config(WIFI_IF_STA, &config) != ESP_OK) {
         wifi_ops_unlock();
         return HAL_WIFI_STATUS_ERR;
@@ -464,11 +475,6 @@ hal_wifi_status_t hal_wifi_connect_sta_async(const char* ssid, const char* passw
     if (s_sta_event_group != NULL) {
         (void)xEventGroupClearBits(s_sta_event_group, kStaGotIpBit | kStaDisconnectedBit);
     }
-
-    // Ensure reconnect attempts are deterministic: esp_wifi_connect() while an
-    // STA session is still active often returns "disconnect before connecting
-    // to new ap" and no new GOT_IP event is emitted.
-    (void)esp_wifi_disconnect();
 
     if (esp_wifi_connect() != ESP_OK) {
         wifi_ops_unlock();

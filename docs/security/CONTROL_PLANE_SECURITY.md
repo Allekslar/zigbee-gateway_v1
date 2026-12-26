@@ -210,7 +210,7 @@ confirmed against `esp_wifi_types_generic.h`) instead of
 supported by target," accepting both WPA2-only and WPA3-capable admin
 devices.
 
-**`main/app_main.cpp`** wired: generates a fresh SSID and passphrase every
+*(Superseded for production by Section 2.22.)* **`main/app_main.cpp`** wired: generates a fresh SSID and passphrase every
 boot (never persisted -- matches "remove... every shared/default
 production secret" being a removal, not a swap for a different fixed
 value) and fails closed (halts with a logged error) if generation fails,
@@ -1988,24 +1988,75 @@ enforce, and only while commissioning is active).
 ### 2.21 How long the provisioning access point stays open
 
 The access point opens at boot when no Wi-Fi network is saved or the saved one
-cannot be reached. It used to close at the first retry, about 15 seconds later,
+cannot be reached in three tries. It used to close at the first retry, about 15 seconds later,
 and only a restart opened it again.
 
-- It now stays open until the gateway is connected. Retries of the saved network
-  (15, 30, then every 60 seconds) run next to it. During an attempt the radio
-  briefly leaves the access point's channel, so joining may need a second try.
+- It now stays open until the gateway is connected. The saved network is retried
+  every two minutes next to it. An attempt takes the radio off the access point's
+  channel for a few seconds, so joining at that moment may need a second try. After a
+  power cut the gateway may therefore return up to two minutes later than the router.
 - While a client is joined to the access point, the saved network is not
   retried, so nobody is cut off during setup. A device left joined therefore
   delays the return to the saved network. One that leaves without signing off
   counts as joined for about five more minutes (ESP-IDF default).
-- Zigbee runs at the same time. ESP-IDF 5.5 does not list an access point next to
-  a Zigbee router as a supported combination, so Zigbee may be less reliable
-  while the access point is open. This has not been measured.
+- Zigbee does not run while the access point is open and starts once it closes.
+  They share one radio, and ESP-IDF 5.5 does not list an access point next to a
+  Zigbee router as a supported combination. Measured on a board with a WPA2 PC
+  adapter: 15 of 15 joins without Zigbee, 0 of 10 with it. If the router is off when
+  the gateway starts, Zigbee devices therefore stay offline until about three minutes
+  after the router is back, or longer while a client stays joined to the access point.
+- A reset over USB (flashing, opening the serial port) while Zigbee runs leaves the
+  Wi-Fi receiver deaf: scans find nothing and nobody can join. The firmware
+  therefore restarts itself once after such a reset. A software restart (OTA) and an
+  RTC watchdog reset did not cause this in tests; other watchdogs were not tested. A
+  USB reset in the seconds between an update's download and its restart makes the
+  gateway return to the old version.
 - Once connected, it closes after 60 seconds without clients.
 - It does not open when the network is lost during operation. After changing the
   router or its password, restart the gateway to get the access point.
 
-The passphrase is still random per boot and shown only on the serial console.
+The passphrase is on the device label (Section 2.22).
+
+### 2.22 The setup access point passphrase comes from the device label
+
+In production the passphrase is derived from the per-device manufacturing secret
+(the proof of possession, called the device code on the label), so it is the same
+on every boot and different on every device:
+
+`base32(PBKDF2-HMAC-SHA256(device code, "zgw-setup-ap-pw1", 1 iteration, 10 bytes))`
+
+One iteration is enough because the device code is random, not a password a person
+chose. The device code cannot be recovered from the passphrase.
+
+- The production build no longer writes the passphrase to the serial console.
+- Without a readable device code the access point does not open, and the rest of
+  the gateway keeps starting.
+- Development builds still draw a random passphrase per boot and print it.
+
+Make the label with `scripts/make_device_label.py` (needs `pip install segno`):
+
+```bash
+python3 scripts/make_device_label.py \
+  --mac 00:12:4b:aa:bb:cc \
+  --code-file <file with the device code as hex> \
+  --output <folder outside the repository>/label.svg
+```
+
+The first QR code joins a phone to the access point. The second opens the gateway's
+page with the device code after `#setup=`, a part of the address that the browser does
+not send. The first-time setup page that reads it is tracked in issue #73.
+
+What this means for security:
+
+- The passphrase does not change, so anyone who has seen the label can join the
+  access point while it is open. They reach only the sign-in page: creating the
+  administrator also needs a press of the button on the board, and works only while
+  no administrator exists.
+- While they stay joined, the gateway does not retry its saved network (Section 2.21),
+  so they can keep it offline until they leave. This is possible only while the access
+  point is open, for example when the router was off as the gateway started.
+- The label cannot be revoked without writing a new device code to the board.
+- Changing the derivation makes every printed label wrong.
 
 ## 3. What is explicitly deferred
 
@@ -2089,19 +2140,11 @@ evidence to exist yet -- a judgment call, not a plan-text resolution;
 worth the project owner's attention if it matters before S6 is considered
 releasable.
 
-### 3.3 Provisioning passphrase delivery: an explicit interim decision, not a final design
+### 3.3 Provisioning passphrase delivery: resolved by the device label
 
-Section 2.4's passphrase is delivered to the installer by logging it via
-`ESP_LOGI` at AP start -- a deliberate, user-confirmed interim decision
-(this device has no display, only UART, and no real manufacturing/
-labeling process exists yet), not a resolved production design.
-Section 2.5's `provisioning_secret_provider_get()` development adapter
-now exists and uses the identical posture for its own one-time secret. A
-real production delivery channel (a printed label with a per-device QR
-code or similar manufacturing step, most likely tied to the same
-manufacturing proof-of-possession material the production adapter reads)
-remains a named, tracked follow-up for both secrets -- not resolved by
-either sub-slice.
+Section 2.4 describes the first version, which drew a new passphrase on every boot and
+logged it. Production now derives it from the device code and prints it on a label
+(Section 2.22). Still open: a tool that writes the device code to a new board.
 
 ### 3.4 Session capacity policy and the unused `kSessionSeed` namespace: judgment calls, not plan-text resolutions
 

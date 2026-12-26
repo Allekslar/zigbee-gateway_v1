@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "gateway_id.hpp"
+#include "provisioning_secret_provider.hpp"
 
 namespace service {
 
@@ -39,6 +40,19 @@ namespace service {
 // common::base32_encoded_length(10) == 16. Returns false (out untouched)
 // if `out_capacity` is too small or the underlying RNG call fails.
 bool generate_provisioning_passphrase(char* out, uint32_t out_capacity) noexcept;
+
+// Shortest device secret derive_provisioning_passphrase() accepts (128 bits).
+inline constexpr uint32_t kProvisioningPassphraseMinSecretBytes = 16U;
+
+// Derives the setup AP passphrase from the per-device manufacturing secret, in
+// the same format as above. It is the same on every boot, so it can be printed
+// on the device label (scripts/make_device_label.py computes the same value).
+// The secret cannot be recovered from it. Returns false (out untouched) if the
+// secret is too short or `out_capacity` is too small.
+//
+// Changing the derivation makes every printed label wrong.
+bool derive_provisioning_passphrase(
+    const ProvisioningSecret& secret, char* out, uint32_t out_capacity) noexcept;
 
 // Generates a lowercase-hex-encoded random secret of `byte_len` random
 // bytes (2 * byte_len hex characters + a null terminator) into `out` --

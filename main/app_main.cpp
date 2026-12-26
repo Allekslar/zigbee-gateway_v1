@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include "effect_executor.hpp"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "gateway_id.hpp"
@@ -51,6 +52,13 @@ void deferred_zigbee_start_task(void* arg) {
 }  // namespace
 
 extern "C" void app_main(void) {
+    // A reset over USB (flashing, opening the serial port) does not reset the
+    // radio. If Zigbee was running, Wi-Fi then receives nothing until a real
+    // restart. A software restart resets the radio too.
+    if (esp_reset_reason() == ESP_RST_USB) {
+        esp_restart();
+    }
+
     // Capabilities are computed once from Kconfig/HAL truth sources and handed
     // to the service-owned RuntimeCapabilities projection before anything else
     // starts. Adapters/UI must consult g_runtime.capabilities() rather than
@@ -133,44 +141,49 @@ extern "C" void app_main(void) {
         autoconnect_result == service::ServiceRuntime::BootAutoconnectResult::kCredentialsMissing ||
         autoconnect_result == service::ServiceRuntime::BootAutoconnectResult::kConnectFailed;
     if (should_start_provisioning_ap) {
-        // Plan S6 "Provisioning and credentials" #1 + #4: no shared/
-        // default production secret -- SSID includes a non-secret
-        // gateway suffix, passphrase is 16 cryptographically random
-        // Base32 characters generated fresh every boot (never persisted,
-        // matching "every shared/default production secret" being
-        // removed rather than replaced with a different fixed one).
+        // Plan S6 "Provisioning and credentials" #1 + #4: no shared/default
+        // secret. Production derives the passphrase from the per-device
+        // manufacturing secret, so it matches the printed device label
+        // (scripts/make_device_label.py) and is never logged. Development has
+        // no such secret: it draws a new passphrase and prints it.
         char provisioning_ssid[32]{};
         char provisioning_passphrase[service::SecurityBounds::kProvisioningPassphraseBase32Chars + 1U]{};
-        const bool ssid_built = service::build_provisioning_ap_ssid(
-            g_runtime.gateway_id(), service::kGatewayHostNamePrefix, provisioning_ssid, sizeof(provisioning_ssid));
-        const bool passphrase_generated =
-            service::generate_provisioning_passphrase(provisioning_passphrase, sizeof(provisioning_passphrase));
-        if (!ssid_built || !passphrase_generated) {
-            ESP_LOGE(kTag, "Provisioning AP credential generation failed (ssid=%d, passphrase=%d)",
-                     (int)ssid_built, (int)passphrase_generated);
+        if (!service::build_provisioning_ap_ssid(
+                g_runtime.gateway_id(), service::kGatewayHostNamePrefix, provisioning_ssid,
+                sizeof(provisioning_ssid))) {
+            ESP_LOGE(kTag, "Provisioning AP SSID generation failed");
             while (true) {
                 vTaskDelay(pdMS_TO_TICKS(1000));
             }
         }
-
-        if (!g_runtime.start_provisioning_ap(provisioning_ssid, provisioning_passphrase)) {
+#if defined(CONFIG_ZGW_PRODUCTION_PROFILE) && CONFIG_ZGW_PRODUCTION_PROFILE
+        service::ProvisioningSecret device_secret{};
+        const bool passphrase_ready =
+            service::provisioning_secret_provider_get(&device_secret) ==
+                service::ProvisioningSecretStatus::kAvailable &&
+            service::derive_provisioning_passphrase(
+                device_secret, provisioning_passphrase, sizeof(provisioning_passphrase));
+#else
+        const bool passphrase_ready =
+            service::generate_provisioning_passphrase(provisioning_passphrase, sizeof(provisioning_passphrase));
+#endif
+        if (!passphrase_ready) {
+            // Never open the access point without a passphrase. The rest of the
+            // gateway keeps starting, so a saved network can still be retried.
+            ESP_LOGE(kTag, "Wi-Fi AP not started: no passphrase (device secret missing or unreadable)");
+        } else if (!g_runtime.start_provisioning_ap(provisioning_ssid, provisioning_passphrase)) {
             ESP_LOGE(kTag, "Wi-Fi AP start failed");
             while (true) {
                 vTaskDelay(pdMS_TO_TICKS(1000));
             }
+        } else {
+#if defined(CONFIG_ZGW_PRODUCTION_PROFILE) && CONFIG_ZGW_PRODUCTION_PROFILE
+            ESP_LOGI(kTag, "Wi-Fi AP started (SSID=%s), passphrase is on the device label", provisioning_ssid);
+#else
+            ESP_LOGI(kTag, "Wi-Fi AP started (SSID=%s, passphrase=%s) -- development build only",
+                     provisioning_ssid, provisioning_passphrase);
+#endif
         }
-        // Development-only delivery channel: this device has no display,
-        // only UART. Printing the freshly-generated passphrase to the
-        // serial console is the only way an installer can currently
-        // learn it -- the same interim posture plan #2 explicitly
-        // sanctions for its own analogous case ("development adapter may
-        // generate and print a one-time secret"). A real production
-        // channel (printed label, QR code, or similar manufacturing
-        // step) is not designed yet -- see docs/security/
-        // CONTROL_PLANE_SECURITY.md Section 3 for this named follow-up.
-        ESP_LOGI(kTag, "Wi-Fi AP started (SSID=%s, passphrase=%s) -- development-only console delivery, "
-                       "see docs/security/CONTROL_PLANE_SECURITY.md",
-                 provisioning_ssid, provisioning_passphrase);
     } else {
         ESP_LOGI(kTag, "Wi-Fi AP skipped: saved credentials available and autoconnect started");
     }
