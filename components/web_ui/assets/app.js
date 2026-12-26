@@ -5,1278 +5,12 @@
   const byId = (id) => document.getElementById(id);
   const log = (...args) => console.log("[web-ui]", ...args);
   const withDefault = (value, fallback) => (value === null || value === undefined ? fallback : value);
-  let joinStatusPollTimer = null;
-  let deviceListPollTimer = null;
-  let forceRemoveIndicatorTimer = null;
-  let joinSubmitInFlight = false;
-  let devicesLoadInFlight = false;
-  let devicesLoadInFlightSince = 0;
-  let scanInFlight = false;
-  let otaSubmitInFlight = false;
-  let pendingRemoveRequest = null;
-  let statusToastTimer = null;
-  let lastDevicesPayload = { devices: [], join_window_open: false, join_window_seconds_left: 0 };
-  const pendingPowerCommands = new Map();
-  const optimisticPowerState = new Map();
-  const pendingPowerFeedbackMs = 8000;
   const defaultHttpTimeoutMs = 8000;
   const pollHttpTimeoutMs = 4000;
   const otaPollTimeoutMs = 20 * 60 * 1000;
-
-  const ui = {
-    statusLine: byId("status-line"),
-    debugLine: byId("debug-line"),
-    toastMessage: byId("toast-message"),
-    refreshAllBtn: byId("refresh-all-btn"),
-    networkConnected: byId("network-connected"),
-    networkRevision: byId("network-revision"),
-    mqttEnabled: byId("mqtt-enabled"),
-    mqttConnected: byId("mqtt-connected"),
-    mqttLastError: byId("mqtt-last-error"),
-    mqttBrokerEndpoint: byId("mqtt-broker-endpoint"),
-    networkRefreshBtn: byId("network-refresh-btn"),
-    networkScanBtn: byId("network-scan-btn"),
-    wifiCredentialsStatus: byId("wifi-credentials-status"),
-    wifiCredentialsSsid: byId("wifi-credentials-ssid"),
-    wifiScanBody: byId("wifi-scan-body"),
-    wifiConnectForm: byId("wifi-connect-form"),
-    wifiSsid: byId("wifi-ssid"),
-    wifiPassword: byId("wifi-password"),
-    wifiSaveCredentials: byId("wifi-save-credentials"),
-    deviceJoinForm: byId("device-join-form"),
-    deviceJoinDuration: byId("device-join-duration"),
-    deviceJoinBtn: byId("device-join-btn"),
-    devicesBody: byId("devices-body"),
-    configForm: byId("config-form"),
-    configTimeout: byId("config-timeout"),
-    configRetries: byId("config-retries"),
-    configLastStatus: byId("config-last-status"),
-    configRevision: byId("config-revision"),
-    otaForm: byId("ota-form"),
-    otaManifest: byId("ota-manifest"),
-    otaSubmitBtn: byId("ota-submit-btn"),
-    otaCurrentVersion: byId("ota-current-version"),
-    otaTargetVersion: byId("ota-target-version"),
-    otaStage: byId("ota-stage"),
-    otaProgress: byId("ota-progress"),
-    otaLastError: byId("ota-last-error"),
-    otaRequestId: byId("ota-request-id"),
-    removeConfirmBox: byId("remove-confirm-box"),
-    removeConfirmText: byId("remove-confirm-text"),
-    removeForceRow: byId("remove-force-row"),
-    removeForceCheckbox: byId("remove-force-checkbox"),
-    removeConfirmBtn: byId("remove-confirm-btn"),
-    removeCancelBtn: byId("remove-cancel-btn"),
-  };
-
-  function setDebug(message) {
-    const stamp = new Date().toLocaleTimeString();
-    const line = "[" + stamp + "] " + String(message);
-    log("debug:", line);
-    if (ui.debugLine) {
-      ui.debugLine.textContent = line;
-    }
-  }
-
-  function bind(element, eventName, handler) {
-    if (!element) {
-      log("Missing UI element for event:", eventName);
-      return;
-    }
-    element.addEventListener(eventName, handler);
-  }
-
-  function setStatus(message, level) {
-    log("status:", message, level || "info");
-    ui.statusLine.textContent = message;
-    ui.statusLine.className = "status-line";
-    if (level) {
-      ui.statusLine.classList.add("status-" + level);
-    }
-
-    if (!ui.toastMessage) {
-      return;
-    }
-
-    ui.toastMessage.textContent = message;
-    ui.toastMessage.className = "toast-message";
-    if (level) {
-      ui.toastMessage.classList.add("status-" + level);
-    }
-    ui.toastMessage.hidden = false;
-    if (statusToastTimer !== null) {
-      window.clearTimeout(statusToastTimer);
-    }
-    statusToastTimer = window.setTimeout(function () {
-      if (ui.toastMessage) {
-        ui.toastMessage.hidden = true;
-      }
-      statusToastTimer = null;
-    }, 3500);
-  }
-
-  window.addEventListener("error", function (event) {
-    log("window error:", event.message, "at", event.filename + ":" + event.lineno);
-    setStatus("JS error: " + String(event.message || "unknown"), "error");
-    setDebug("window error " + String(event.filename || "?") + ":" + String(event.lineno || 0));
-  });
-
-  window.addEventListener("unhandledrejection", function (event) {
-    log("unhandled rejection:", event.reason);
-    const reason =
-      event && event.reason && event.reason.message ? event.reason.message : String(withDefault(event && event.reason, "unknown"));
-    setStatus("Promise error: " + reason, "error");
-    setDebug("unhandled rejection " + reason);
-  });
-
-  // Session state for the v1 control plane. The legacy /api/* surface this
-  // UI calls is authenticated in production exactly like the v1 routes, so
-  // every mutation needs the CSRF token that GET /api/v1/auth/session
-  // hands out alongside the session cookie.
-  let csrfToken = "";
-  let sessionActive = false;
-  let gatewayOrigin = ""; // the one address the gateway accepts commands from
-
-  // Sessions end while the page is open (timeout, device restart), and signing
-  // in from another tab replaces the CSRF token.
-  async function requestJson(url, options) {
-    const sentToken = csrfToken; // another request may refresh it meanwhile
-    try {
-      return await sendJson(url, options);
-    } catch (error) {
-      if (url === "/api/v1/auth/login" || url === "/api/v1/auth/session") {
-        throw error;
-      }
-      if (error && error.status === 401 && sessionActive) {
-        showLogin("sessionEnded", false);
-      }
-      if (error && error.message === "csrf_or_origin_invalid") {
-        const session = await sendJson("/api/v1/auth/session");
-        const token = String(withDefault(session && session.csrf_token, ""));
-        if (token === sentToken) {
-          const refused = new Error("this address is read-only, open " + (gatewayOrigin || "the gateway by its .local name"));
-          refused.code = "read_only";
-          throw refused;
-        }
-        csrfToken = token;
-        return await sendJson(url, options);
-      }
-      throw error;
-    }
-  }
-
-  async function sendJson(url, options) {
-    log("request:start", url, options && options.method ? options.method : "GET");
-    setDebug("request:start " + String(options && options.method ? options.method : "GET") + " " + url);
-    const requestOptions = Object.assign({ cache: "no-store", credentials: "same-origin" }, options || {});
-    const requestMethod = String(requestOptions.method || "GET").toUpperCase();
-    if (requestMethod !== "GET" && csrfToken) {
-      requestOptions.headers = Object.assign({}, requestOptions.headers || {}, { "X-CSRF-Token": csrfToken });
-    }
-    const timeoutCandidate = Number(withDefault(requestOptions.timeoutMs, defaultHttpTimeoutMs));
-    const timeoutMs = Number.isFinite(timeoutCandidate) && timeoutCandidate > 0 ? timeoutCandidate : defaultHttpTimeoutMs;
-    delete requestOptions.timeoutMs;
-
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    if (controller !== null) {
-      requestOptions.signal = controller.signal;
-    }
-
-    let response;
-    let text = "";
-    let raceTimeoutHandle = null;
-    try {
-      const fetchPromise = fetch(url, requestOptions);
-      const timeoutPromise = new Promise(function (_resolve, reject) {
-        raceTimeoutHandle = window.setTimeout(function () {
-          if (controller !== null) {
-            controller.abort();
-          }
-          const timeoutError = new Error("request_timeout");
-          timeoutError.code = "timeout";
-          reject(timeoutError);
-        }, timeoutMs);
-      });
-      response = await Promise.race([fetchPromise, timeoutPromise]);
-      text = await response.text();
-      setDebug("request:response " + String(response.status) + " " + url);
-    } catch (error) {
-      if (error && error.name === "AbortError") {
-        const timeoutError = new Error("request_timeout");
-        timeoutError.code = "timeout";
-        setDebug("request:timeout " + url);
-        throw timeoutError;
-      }
-      setDebug("request:error " + url + " " + String(error && error.message ? error.message : error));
-      throw error;
-    } finally {
-      if (raceTimeoutHandle !== null) {
-        window.clearTimeout(raceTimeoutHandle);
-      }
-    }
-
-    log("request:response", url, response.status, text);
-    let payload = {};
-    if (text) {
-      try {
-        payload = JSON.parse(text);
-      } catch (_error) {
-        payload = { error: "invalid_json" };
-      }
-    }
-
-    if (!response.ok) {
-      gatewayOrigin = response.headers.get("X-Gateway-Origin") || gatewayOrigin;
-      const reason = payload && payload.error ? payload.error : "request_failed";
-      const error = new Error(reason);
-      error.status = response.status;
-      error.retryAfter = Number(response.headers.get("Retry-After")) || 0;
-      error.payload = payload;
-      error.setup = response.headers.get("X-Setup") || "";
-      throw error;
-    }
-
-    return payload;
-  }
-
-  function formatTemperature(value) {
-    if (value === null || value === undefined) {
-      return "n/a";
-    }
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed)) {
-      return "n/a";
-    }
-    return parsed.toFixed(2) + " °C";
-  }
-
-  function formatBattery(battery) {
-    if (!battery || (battery.percent === null || battery.percent === undefined) && (battery.voltage_mv === null || battery.voltage_mv === undefined)) {
-      return "n/a";
-    }
-    const parts = [];
-    if (battery.percent !== null && battery.percent !== undefined) {
-      parts.push(String(battery.percent) + "%");
-    }
-    if (battery.voltage_mv !== null && battery.voltage_mv !== undefined) {
-      parts.push(String(battery.voltage_mv) + " mV");
-    }
-    return parts.join(" / ");
-  }
-
-  function formatContact(contact) {
-    if (!contact) {
-      return "unknown";
-    }
-    let text = String(withDefault(contact.state, "unknown"));
-    if (contact.tamper) {
-      text += ", tamper";
-    }
-    if (contact.battery_low) {
-      text += ", battery_low";
-    }
-    return text;
-  }
-
-  function reportingStateClass(reportingState) {
-    switch (reportingState) {
-      case "reporting_active":
-        return "chip-ok";
-      case "stale":
-        return "chip-warn";
-      case "unknown":
-        return "chip-error";
-      default:
-        return "chip";
-    }
-  }
-
-  function sleep(ms) {
-    return new Promise(function (resolve) {
-      window.setTimeout(resolve, ms);
-    });
-  }
-
-  function extractRequestId(payload) {
-    const requestId = Number(withDefault(payload && payload.request_id, payload && payload.correlation_id));
-    if (!Number.isFinite(requestId) || requestId <= 0) {
-      throw new Error("invalid_request_id");
-    }
-    return requestId;
-  }
-
-  function getPendingPowerCommand(shortAddr) {
-    const pending = pendingPowerCommands.get(shortAddr);
-    if (!pending) {
-      return null;
-    }
-    if (Date.now() - pending.startedAt > pendingPowerFeedbackMs) {
-      pendingPowerCommands.delete(shortAddr);
-      optimisticPowerState.delete(shortAddr);
-      return null;
-    }
-    return pending;
-  }
-
-  function reconcilePendingPowerCommands(devices) {
-    const activeShortAddrs = new Set();
-    devices.forEach(function (device) {
-      const shortAddr = Number(device.short_addr || 0);
-      if (!Number.isFinite(shortAddr) || shortAddr <= 0) {
-        return;
-      }
-      activeShortAddrs.add(shortAddr);
-      const pending = getPendingPowerCommand(shortAddr);
-      if (!pending) {
-        return;
-      }
-      if (Boolean(device.power_on) === pending.nextPower) {
-        pendingPowerCommands.delete(shortAddr);
-        optimisticPowerState.delete(shortAddr);
-      }
-    });
-
-    Array.from(pendingPowerCommands.keys()).forEach(function (shortAddr) {
-      if (!activeShortAddrs.has(shortAddr)) {
-        pendingPowerCommands.delete(shortAddr);
-        optimisticPowerState.delete(shortAddr);
-      } else {
-        getPendingPowerCommand(shortAddr);
-      }
-    });
-  }
-
-  function renderPowerButton(shortAddr, desiredPower, selectedPower, pending) {
-    const isSelected = selectedPower === desiredPower;
-    const isPending = Boolean(pending) && pending.nextPower === desiredPower;
-    const label = desiredPower ? "Turn On" : "Turn Off";
-    const classes = [
-      "secondary",
-      "device-power-btn",
-      desiredPower ? "power-on" : "power-off",
-      isSelected ? "is-current" : "is-idle",
-      isPending ? "is-pending" : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-    const disabledAttr = pending ? " disabled" : "";
-
-    return (
-      '<button class="' +
-      classes +
-      '" data-device-toggle="' +
-      shortAddr +
-      '" data-next-power="' +
-      String(desiredPower) +
-      '"' +
-      disabledAttr +
-      ">" +
-      label +
-      "</button>"
-    );
-  }
-
-  function rerenderDevicesFromCache() {
-    reconcilePendingPowerCommands(Array.isArray(lastDevicesPayload.devices) ? lastDevicesPayload.devices : []);
-    renderDevices(lastDevicesPayload);
-  }
-
-  // The gateway did not answer. Browsers word this differently, so the text of
-  // the error says nothing.
-  function isConnectionError(error) {
-    return Boolean(error) && !error.status && error.code !== "read_only";
-  }
-
-  async function pollNetworkResult(requestId, timeoutMs, pollIntervalMs, onPending) {
-    const startedAt = Date.now();
-    const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5000;
-    const interval = Number.isFinite(pollIntervalMs) && pollIntervalMs > 0 ? pollIntervalMs : 150;
-
-    while (Date.now() - startedAt <= timeout) {
-      let result = null;
-      try {
-        result = await requestJson(
-          "/api/network/result?request_id=" + String(requestId) + "&_ts=" + String(Date.now()),
-          { method: "GET", timeoutMs: pollHttpTimeoutMs }
-        );
-      } catch (error) {
-        if (isConnectionError(error)) {
-          await sleep(interval);
-          continue;
-        }
-        throw error;
-      }
-      if (Boolean(result.ready)) {
-        return result;
-      }
-      if (typeof onPending === "function") {
-        onPending(result);
-      }
-      await sleep(interval);
-    }
-
-    throw new Error("operation_timeout");
-  }
-
-  async function pollOtaResult(requestId, timeoutMs, pollIntervalMs, onPending) {
-    const startedAt = Date.now();
-    const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20000;
-    const interval = Number.isFinite(pollIntervalMs) && pollIntervalMs > 0 ? pollIntervalMs : 250;
-
-    while (Date.now() - startedAt <= timeout) {
-      const snapshot = await loadOta();
-      if (Number(withDefault(snapshot && snapshot.active_request_id, 0)) === Number(requestId) && typeof onPending === "function") {
-        onPending(snapshot);
-      }
-
-      let result = null;
-      try {
-        result = await requestJson(
-          "/api/ota/result?request_id=" + String(requestId) + "&_ts=" + String(Date.now()),
-          { method: "GET", timeoutMs: pollHttpTimeoutMs }
-        );
-      } catch (error) {
-        if (isConnectionError(error)) {
-          await sleep(interval);
-          continue;
-        }
-        throw error;
-      }
-
-      if (Boolean(result.ready)) {
-        return result;
-      }
-      await sleep(interval);
-    }
-
-    throw new Error("operation_timeout");
-  }
-
-  function renderDevices(data) {
-    const devices = Array.isArray(data.devices) ? data.devices : [];
-    if (devices.length === 0) {
-      pendingPowerCommands.clear();
-      optimisticPowerState.clear();
-      ui.devicesBody.innerHTML = '<tr><td colspan="6">No devices</td></tr>';
-      return;
-    }
-
-    const rows = devices
-      .map((device) => {
-        const shortAddr = Number(device.short_addr || 0);
-        const powerOn = Boolean(device.power_on);
-        const pendingPower = getPendingPowerCommand(shortAddr);
-        const optimisticSelection = optimisticPowerState.get(shortAddr);
-        const selectedPower = optimisticSelection === undefined ? powerOn : optimisticSelection;
-        const forceRemoveArmed = Boolean(device.force_remove_armed);
-        const forceRemoveMsLeft = Number(withDefault(device.force_remove_ms_left, 0));
-        const forceRemoveSecondsLeft = Math.max(0, Math.ceil(forceRemoveMsLeft / 1000));
-        const forceRemoveIndicator = forceRemoveArmed
-          ? '<div class="pending-remove" data-force-remove-seconds="' +
-            String(forceRemoveSecondsLeft) +
-            '">force-remove armed (' +
-            String(forceRemoveSecondsLeft) +
-            "s left)</div>"
-          : "";
-        const removeDisabledAttr = forceRemoveArmed ? " disabled" : "";
-        const offline = !Boolean(device.online);
-        const stale = Boolean(device.stale);
-        const healthChips =
-          '<div class="chip-row">' +
-          '<span class="chip ' + (offline ? "chip-error" : "chip-ok") + '">' + (offline ? "offline" : "online") + "</span>" +
-          (stale ? '<span class="chip chip-warn">stale</span>' : "") +
-          "</div>";
-        const reportingState = String(withDefault(device.reporting_state, "unknown"));
-        const reportingClass = reportingStateClass(reportingState);
-        const reportingCell =
-          '<div class="chip-row"><span class="chip ' +
-          reportingClass +
-          '">' +
-          reportingState +
-          '</span><span class="chip">last=' +
-          String(withDefault(device.last_report_at, 0)) +
-          " ms</span></div>";
-        const telemetryCell =
-          '<div class="telemetry-grid">' +
-          '<div class="telemetry-value">T: ' + formatTemperature(device.temperature_c) + "</div>" +
-          '<div class="telemetry-value">Occ: ' + String(withDefault(device.occupancy, "unknown")) + "</div>" +
-          '<div class="telemetry-value">Contact: ' + formatContact(device.contact) + "</div>" +
-          '<div class="telemetry-value">Battery: ' + formatBattery(device.battery) + "</div>" +
-          '<div class="telemetry-value">LQI/RSSI: ' +
-          String(withDefault(device.lqi, "n/a")) +
-          " / " +
-          String(withDefault(device.rssi, "n/a")) +
-          "</div>" +
-          "</div>";
-        const powerButtons =
-          '<div class="device-power-actions">' +
-          renderPowerButton(shortAddr, true, selectedPower, pendingPower) +
-          renderPowerButton(shortAddr, false, selectedPower, pendingPower) +
-          "</div>";
-        return (
-          "<tr>" +
-          "<td>" +
-          shortAddr +
-          "</td>" +
-          "<td>" +
-          healthChips +
-          "</td>" +
-          "<td>" +
-          (powerOn ? "on" : "off") +
-          "</td>" +
-          "<td>" +
-          reportingCell +
-          "</td>" +
-          "<td>" +
-          telemetryCell +
-          "</td>" +
-          "<td>" +
-          powerButtons +
-          ' <button class="danger" data-device-remove="' +
-          shortAddr +
-          '"' +
-          removeDisabledAttr +
-          ">Remove</button>" +
-          forceRemoveIndicator +
-          "</td>" +
-          "</tr>"
-        );
-      })
-      .join("");
-
-    ui.devicesBody.innerHTML = rows;
-    ensureForceRemoveIndicatorTimer();
-  }
-
-  function stopJoinStatusPolling() {
-    if (joinStatusPollTimer !== null) {
-      window.clearInterval(joinStatusPollTimer);
-      joinStatusPollTimer = null;
-    }
-  }
-
-  function ensureDeviceListPolling() {
-    if (deviceListPollTimer !== null) {
-      return;
-    }
-    deviceListPollTimer = window.setInterval(function () {
-      if (devicesLoadInFlight && Date.now() - devicesLoadInFlightSince > defaultHttpTimeoutMs + 2000) {
-        log("device polling watchdog: reset stale in-flight flag");
-        devicesLoadInFlight = false;
-        devicesLoadInFlightSince = 0;
-      }
-      if (scanInFlight || !sessionActive) {
-        return;
-      }
-      loadDevices().catch(function (error) {
-        log("device polling loadDevices failed:", error && error.message ? error.message : error);
-      });
-    }, 3000);
-  }
-
-  function applyJoinWindowState(open, secondsLeft) {
-    const joinOpen = Boolean(open);
-    const safeSeconds = Math.max(0, Number(withDefault(secondsLeft, 0)));
-
-    if (joinOpen) {
-      ui.deviceJoinBtn.classList.add("joining");
-      ui.deviceJoinBtn.disabled = true;
-      ui.deviceJoinBtn.style.setProperty("--join-progress", "0%");
-      ui.deviceJoinBtn.textContent = "Joining... " + String(safeSeconds) + "s";
-      if (joinStatusPollTimer === null) {
-        joinStatusPollTimer = window.setInterval(function () {
-          loadDevices().catch(function (error) {
-            log("join polling loadDevices failed:", error && error.message ? error.message : error);
-          });
-        }, 1000);
-      }
-      return;
-    }
-
-    stopJoinStatusPolling();
-    ui.deviceJoinBtn.classList.remove("joining");
-    ui.deviceJoinBtn.disabled = false;
-    ui.deviceJoinBtn.style.removeProperty("--join-progress");
-    ui.deviceJoinBtn.textContent = "Join Device";
-  }
-
-  async function loadDevices() {
-    if (devicesLoadInFlight) {
-      setDebug("loadDevices skipped in-flight");
-      return;
-    }
-    devicesLoadInFlight = true;
-    devicesLoadInFlightSince = Date.now();
-    log("loadDevices");
-    setDebug("loadDevices start");
-    try {
-      const data = await requestJson("/api/devices", { method: "GET", timeoutMs: pollHttpTimeoutMs });
-      lastDevicesPayload = data;
-      reconcilePendingPowerCommands(Array.isArray(data.devices) ? data.devices : []);
-      renderDevices(data);
-      applyJoinWindowState(data.join_window_open, data.join_window_seconds_left);
-      setDebug("loadDevices ok");
-    } finally {
-      devicesLoadInFlight = false;
-      devicesLoadInFlightSince = 0;
-    }
-  }
-
-  async function loadNetwork() {
-    log("loadNetwork");
-    setDebug("loadNetwork start");
-    const data = await requestJson("/api/network", { method: "GET", timeoutMs: pollHttpTimeoutMs });
-    const mqtt = data && data.mqtt ? data.mqtt : {};
-    ui.networkConnected.textContent = data.connected ? "yes" : "no";
-    ui.networkRevision.textContent = String(withDefault(data.revision, "-"));
-    ui.mqttEnabled.textContent = mqtt.enabled ? "yes" : "no";
-    ui.mqttConnected.textContent = mqtt.connected ? "yes" : "no";
-    ui.mqttLastError.textContent = String(withDefault(mqtt.last_connect_error, "none"));
-    ui.mqttBrokerEndpoint.textContent = String(withDefault(mqtt.broker_endpoint, "")) || "-";
-    setDebug("loadNetwork ok");
-  }
-
-  async function loadCredentialsStatus() {
-    log("loadCredentialsStatus");
-    setDebug("loadCredentialsStatus start");
-    const accepted = await requestJson("/api/network/credentials/status", { method: "GET", timeoutMs: pollHttpTimeoutMs });
-    const requestId = extractRequestId(accepted);
-    const data = await pollNetworkResult(requestId, 2000, 100);
-    const saved = Boolean(data.saved);
-    const hasPassword = Boolean(data.has_password);
-    ui.wifiCredentialsStatus.textContent = saved
-      ? hasPassword
-        ? "saved"
-        : "saved (open/no password)"
-      : "not saved";
-    ui.wifiCredentialsSsid.textContent = saved ? String(data.ssid || "-") : "-";
-    setDebug("loadCredentialsStatus ok");
-  }
-
-  function escapeHtml(value) {
-    return String(value)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
-
-  function renderScanResult(data) {
-    const networks = Array.isArray(data.networks) ? data.networks : [];
-    if (networks.length === 0) {
-      ui.wifiScanBody.innerHTML = '<tr><td colspan="3">No networks found</td></tr>';
-      return;
-    }
-
-    ui.wifiScanBody.innerHTML = networks
-      .map(function (net) {
-        const ssid = String(net.ssid || "");
-        // Anyone in radio range chooses this text.
-        const safeSsid = escapeHtml(ssid);
-        return (
-          "<tr data-ssid=\"" +
-          safeSsid +
-          "\">" +
-          "<td>" +
-          safeSsid +
-          "</td>" +
-          "<td>" +
-              String(withDefault(net.rssi, "-")) +
-              "</td>" +
-              "<td>" +
-              (Boolean(withDefault(net.is_open, net.open)) ? "yes" : "no") +
-              "</td>" +
-              "</tr>"
-            );
-      })
-      .join("");
-  }
-
-  async function loadConfig() {
-    log("loadConfig");
-    setDebug("loadConfig start");
-    const data = await requestJson("/api/config", { method: "GET", timeoutMs: pollHttpTimeoutMs });
-    ui.configTimeout.value = String(withDefault(data.command_timeout_ms, ""));
-    ui.configRetries.value = String(withDefault(data.max_command_retries, ""));
-    ui.configLastStatus.textContent = String(withDefault(data.last_command_status, "-"));
-    ui.configRevision.textContent = String(withDefault(data.revision, "-"));
-    setDebug("loadConfig ok");
-  }
-
-  function renderOta(data) {
-    const currentVersion = String(withDefault(data && data.current_version, "")) || "-";
-    const targetVersion = String(withDefault(data && data.target_version, "")) || "-";
-    const stage = String(withDefault(data && data.stage, "idle"));
-    const lastError = String(withDefault(data && data.last_error, "ok"));
-    const requestId = Number(withDefault(data && data.active_request_id, 0));
-    const downloadedBytes = Number(withDefault(data && data.downloaded_bytes, 0));
-    const imageSize = Number(withDefault(data && data.image_size, 0));
-    const progressPercent = Number(withDefault(data && data.progress_percent, 0));
-    const imageSizeKnown = Boolean(withDefault(data && data.image_size_known, false));
-    const progressText = imageSizeKnown && imageSize > 0
-      ? String(progressPercent) + "% (" + String(downloadedBytes) + "/" + String(imageSize) + " B)"
-      : String(downloadedBytes) + " B";
-
-    ui.otaCurrentVersion.textContent = currentVersion;
-    ui.otaTargetVersion.textContent = targetVersion;
-    ui.otaStage.textContent = stage;
-    ui.otaProgress.textContent = progressText;
-    ui.otaLastError.textContent = lastError;
-    ui.otaRequestId.textContent = requestId > 0 ? String(requestId) : "-";
-  }
-
-  async function loadOta() {
-    log("loadOta");
-    setDebug("loadOta start");
-    const data = await requestJson("/api/ota", { method: "GET", timeoutMs: pollHttpTimeoutMs });
-    renderOta(data);
-    setDebug("loadOta ok");
-    return data;
-  }
-
-  function otaStageIsActive(stage) {
-    return stage === "queued" || stage === "downloading" || stage === "switch_pending" || stage === "reboot_pending";
-  }
-
-  async function refreshAll() {
-    log("refreshAll");
-    setDebug("refreshAll start");
-    setStatus("Refreshing...", "warn");
-    const tasks = [
-      { name: "devices", run: loadDevices },
-      { name: "network", run: loadNetwork },
-      { name: "credentials", run: loadCredentialsStatus },
-      { name: "config", run: loadConfig },
-      { name: "ota", run: loadOta },
-    ];
-    // Sequential, NOT Promise.allSettled over the whole list.
-    //
-    // Firing these in parallel makes the browser open a separate connection
-    // per request, and each one costs a full TLS handshake -- measured at
-    // ~0.4s on this device, performed one at a time by the single HTTPS
-    // server task. Five at once therefore spend seconds queueing before the
-    // last even starts, and the 4s per-request timeout cancelled most of
-    // them (visible in the browser as `network`, `status`, `config` and
-    // `ota` all cancelled at exactly 4.00s).
-    //
-    // Run in sequence and the browser reuses one kept-alive connection for
-    // all of them: one handshake instead of five. Measured end to end at
-    // roughly one second for the whole set, against several seconds and
-    // partial failure when parallel.
-    const settled = [];
-    for (const task of tasks) {
-      try {
-        settled.push({ status: "fulfilled", value: await task.run() });
-      } catch (error) {
-        settled.push({ status: "rejected", reason: error });
-      }
-    }
-    const failed = settled
-      .map(function (entry, index) {
-        return { entry: entry, name: tasks[index].name };
-      })
-      .filter(function (item) {
-        return item.entry.status === "rejected";
-      });
-    if (failed.length === 0) {
-      setStatus("Data updated", "ok");
-      setDebug("refreshAll ok");
-      return;
-    }
-
-    const firstReason = failed[0] && failed[0].entry && failed[0].entry.reason ? failed[0].entry.reason : null;
-    const firstMessage = firstReason && firstReason.message ? firstReason.message : "partial_refresh_failed";
-    const failedNames = failed.map(function (item) {
-      return item.name;
-    }).join(",");
-    setStatus("Partial refresh: " + firstMessage, "warn");
-    setDebug("refreshAll failed " + failedNames + " " + firstMessage);
-  }
-
-  async function submitNetworkRefresh() {
-    log("submitNetworkRefresh");
-    setStatus("Submitting network refresh...", "warn");
-    try {
-      const result = await requestJson("/api/network/refresh", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      });
-      setStatus("Network refresh accepted, correlation_id=" + result.correlation_id, "ok");
-      await loadNetwork();
-    } catch (error) {
-      setStatus("Network refresh failed: " + error.message, "error");
-    }
-  }
-
-  async function scanNetworks() {
-    if (scanInFlight) {
-      setStatus("Scan is already in progress...", "warn");
-      return;
-    }
-    scanInFlight = true;
-    if (ui.networkScanBtn) {
-      ui.networkScanBtn.disabled = true;
-    }
-    log("scanNetworks:button-click");
-    setStatus("Scanning Wi-Fi...", "warn");
-    try {
-      const accepted = await requestJson("/api/network/scan", { method: "GET" });
-      const requestId = extractRequestId(accepted);
-      let scanQueuedShown = false;
-      let scanProgressShown = false;
-      const data = await pollNetworkResult(requestId, 15000, 200, function (pending) {
-        if (pending && pending.status === "scan_queued" && !scanQueuedShown) {
-          scanQueuedShown = true;
-          setStatus("Scanning Wi-Fi... (queued)", "warn");
-          return;
-        }
-        if (pending && pending.status === "scan_in_progress" && !scanProgressShown) {
-          scanProgressShown = true;
-          setStatus("Scanning Wi-Fi... (scan in progress)", "warn");
-        }
-      });
-      if (!Boolean(data.ok)) {
-        throw new Error(String(withDefault(data.error, "scan_failed")));
-      }
-      renderScanResult(data);
-      const count = Number(
-        withDefault(data.count, withDefault(data.scan_count, Array.isArray(data.networks) ? data.networks.length : 0))
-      );
-      setStatus("Scan complete: " + String(Number.isFinite(count) ? count : 0) + " network(s)", "ok");
-    } catch (error) {
-      setStatus("Scan failed: " + error.message, "error");
-    } finally {
-      scanInFlight = false;
-      if (ui.networkScanBtn) {
-        ui.networkScanBtn.disabled = false;
-      }
-    }
-  }
-
-  async function submitWifiConnect(event) {
-    event.preventDefault();
-    log("submitWifiConnect");
-
-    const ssid = ui.wifiSsid.value.trim();
-    if (!ssid) {
-      setStatus("SSID is required", "error");
-      return;
-    }
-
-    const password = ui.wifiPassword.value;
-    const saveCredentials = Boolean(ui.wifiSaveCredentials.checked);
-
-    setStatus("Connecting to Wi-Fi...", "warn");
-    try {
-      const accepted = await requestJson("/api/network/connect", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ssid: ssid,
-          password: password,
-          save_credentials: saveCredentials,
-        }),
-      });
-      const requestId = extractRequestId(accepted);
-      const result = await pollNetworkResult(requestId, 15000, 200);
-      if (!Boolean(result.ok)) {
-        throw new Error(String(withDefault(result.error, "connect_failed")));
-      }
-      setStatus("Wi-Fi connect request accepted", "ok");
-      await loadNetwork();
-      await loadCredentialsStatus();
-    } catch (error) {
-      setStatus("Wi-Fi connect failed: " + error.message, "error");
-    }
-  }
-
-  async function submitDevicePower(shortAddr, nextPower) {
-    log("submitDevicePower", shortAddr, nextPower);
-    optimisticPowerState.set(shortAddr, Boolean(nextPower));
-    pendingPowerCommands.set(shortAddr, {
-      nextPower: Boolean(nextPower),
-      startedAt: Date.now(),
-    });
-    rerenderDevicesFromCache();
-    setStatus("Submitting device command...", "warn");
-    try {
-      const result = await requestJson("/api/devices/power", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          short_addr: shortAddr,
-          power_on: nextPower,
-        }),
-      });
-      setStatus("Device command accepted, correlation_id=" + result.correlation_id, "ok");
-      await loadDevices();
-      await loadConfig();
-    } catch (error) {
-      pendingPowerCommands.delete(shortAddr);
-      optimisticPowerState.delete(shortAddr);
-      rerenderDevicesFromCache();
-      setStatus("Device command failed: " + error.message, "error");
-    }
-  }
-
-  function removeDeviceRowFromUi(shortAddr) {
-    const row = ui.devicesBody.querySelector('button[data-device-remove="' + String(shortAddr) + '"]');
-    if (!row) {
-      return;
-    }
-    const tableRow = row.closest("tr");
-    if (tableRow) {
-      tableRow.remove();
-    }
-    if (!ui.devicesBody.querySelector("tr")) {
-      ui.devicesBody.innerHTML = '<tr><td colspan="6">No devices</td></tr>';
-    }
-  }
-
-  function hideRemoveConfirm() {
-    pendingRemoveRequest = null;
-    ui.removeForceCheckbox.checked = false;
-    ui.removeConfirmBox.hidden = true;
-  }
-
-  function requestDeviceRemove(shortAddr) {
-    const hex = "0x" + shortAddr.toString(16);
-    pendingRemoveRequest = { shortAddr: shortAddr };
-    ui.removeConfirmText.textContent = "Confirm device removal " + hex;
-    ui.removeConfirmBox.hidden = false;
-    setStatus("Confirm removal in the Status section", "warn");
-  }
-
-  async function submitDeviceRemove(shortAddr, forceRemove) {
-    log("submitDeviceRemove", shortAddr, forceRemove);
-    const forceRemoveTimeoutMs = 5000;
-
-    setStatus("Removing device...", "warn");
-    try {
-      const accepted = await requestJson("/api/devices/remove", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          short_addr: shortAddr,
-          force_remove: forceRemove,
-          force_remove_timeout_ms: forceRemoveTimeoutMs,
-        }),
-      });
-      const requestId = extractRequestId(accepted);
-      const result = await pollNetworkResult(requestId, 8000, 200);
-      if (!Boolean(result.ok)) {
-        throw new Error(String(withDefault(result.error, "remove_failed")));
-      }
-      if (result.force_remove) {
-        setStatus(
-          "Force remove armed, fallback timeout " +
-            String(withDefault(result.force_remove_timeout_ms, forceRemoveTimeoutMs)) +
-            " ms",
-          "ok"
-        );
-        await loadDevices();
-      } else {
-        removeDeviceRowFromUi(shortAddr);
-        setStatus("Device remove requested", "ok");
-      }
-      await loadConfig();
-      window.setTimeout(refreshAll, 1500);
-    } catch (error) {
-      setStatus("Device remove failed: " + error.message, "error");
-    }
-  }
-
-  async function submitDeviceJoin() {
-    log("submitDeviceJoin");
-    if (joinSubmitInFlight) {
-      return;
-    }
-
-    const durationSeconds = Number(ui.deviceJoinDuration.value);
-    if (!Number.isFinite(durationSeconds) || durationSeconds < 1 || durationSeconds > 255) {
-      setStatus("Join duration must be in range 1..255 seconds", "error");
-      return;
-    }
-
-    joinSubmitInFlight = true;
-    ui.deviceJoinBtn.disabled = true;
-    setStatus("Starting join window...", "warn");
-    try {
-      const accepted = await requestJson("/api/devices/join", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ duration_seconds: durationSeconds }),
-      });
-      const requestId = extractRequestId(accepted);
-      const result = await pollNetworkResult(requestId, 5000, 150);
-      if (!Boolean(result.ok)) {
-        throw new Error(String(withDefault(result.error, "join_failed")));
-      }
-      const activeWindow = Number(withDefault(result.duration_seconds, durationSeconds));
-      setStatus("Join window opened for " + String(activeWindow) + "s", "ok");
-      await loadDevices();
-    } catch (error) {
-      if (error && error.message === "join_window_already_open") {
-        const secondsLeft = Number(withDefault(error.payload && error.payload.seconds_left, 0));
-        setStatus("Join window already open (" + String(Math.max(0, secondsLeft)) + "s left)", "warn");
-        await loadDevices();
-        return;
-      }
-      setStatus("Device join failed: " + error.message, "error");
-    } finally {
-      joinSubmitInFlight = false;
-      if (!ui.deviceJoinBtn.classList.contains("joining")) {
-        ui.deviceJoinBtn.disabled = false;
-      }
-    }
-  }
-
-  function tickForceRemoveIndicators() {
-    const indicators = ui.devicesBody.querySelectorAll(".pending-remove[data-force-remove-seconds]");
-    indicators.forEach(function (node) {
-      const current = Number(node.getAttribute("data-force-remove-seconds"));
-      if (!Number.isFinite(current) || current <= 0) {
-        return;
-      }
-      const next = current - 1;
-      node.setAttribute("data-force-remove-seconds", String(next));
-      node.textContent = "force-remove armed (" + String(next) + "s left)";
-    });
-  }
-
-  function ensureForceRemoveIndicatorTimer() {
-    if (forceRemoveIndicatorTimer !== null) {
-      return;
-    }
-    forceRemoveIndicatorTimer = window.setInterval(tickForceRemoveIndicators, 1000);
-  }
-
-  async function submitConfig(event) {
-    event.preventDefault();
-    log("submitConfig");
-
-    const timeout = Number(ui.configTimeout.value);
-    const retries = Number(ui.configRetries.value);
-    const payload = {};
-    if (Number.isFinite(timeout) && timeout > 0) {
-      payload.command_timeout_ms = timeout;
-    }
-    if (Number.isFinite(retries) && retries >= 0 && retries <= 5) {
-      payload.max_command_retries = retries;
-    }
-
-    setStatus("Saving config...", "warn");
-    try {
-      await requestJson("/api/config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      setStatus("Config update accepted", "ok");
-      await loadConfig();
-    } catch (error) {
-      setStatus("Config save failed: " + error.message, "error");
-    }
-  }
-
-  async function submitOta(event) {
-    event.preventDefault();
-    if (otaSubmitInFlight) {
-      return;
-    }
-
-    const file = ui.otaManifest.files && ui.otaManifest.files[0];
-    if (!file) {
-      setStatus("Choose the update manifest file", "error");
-      return;
-    }
-
-    otaSubmitInFlight = true;
-    if (ui.otaSubmitBtn) {
-      ui.otaSubmitBtn.disabled = true;
-    }
-
-    setStatus("Starting OTA...", "warn");
-    try {
-      let manifest;
-      try {
-        manifest = JSON.parse(await file.text());
-      } catch (_error) {
-        manifest = null;
-      }
-      if (!manifest || typeof manifest.url !== "string") {
-        throw new Error("this file is not an update manifest");
-      }
-      const accepted = await requestJson("/api/ota", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url: manifest.url,
-          target_version: manifest.version,
-          sha256: manifest.sha256,
-          project: manifest.project,
-          board: manifest.board,
-          chip_target: manifest.chip_target,
-          min_schema: manifest.min_schema,
-          allow_downgrade: manifest.allow_downgrade,
-          signature_algo: manifest.signature_algo,
-          signature_key_id: manifest.signature_key_id,
-          signature: manifest.signature,
-        }),
-      });
-      const requestId = extractRequestId(accepted);
-      const result = await pollOtaResult(requestId, otaPollTimeoutMs, 500, function (snapshot) {
-        const stage = String(withDefault(snapshot && snapshot.stage, "queued"));
-        if (stage === "queued") {
-          setStatus("OTA queued...", "warn");
-          return;
-        }
-
-        const progress = Number(withDefault(snapshot && snapshot.progress_percent, 0));
-        setStatus("OTA " + stage + " (" + String(progress) + "%)", "warn");
-      });
-
-      if (!Boolean(result.ok)) {
-        throw new Error(String(withDefault(result.error, "ota_failed")));
-      }
-
-      await loadOta();
-      setStatus(
-        result.reboot_required
-          ? "OTA image staged successfully. Reboot is scheduled automatically."
-          : "OTA completed successfully.",
-        "ok"
-      );
-    } catch (error) {
-      let snapshot = null;
-      try {
-        snapshot = await loadOta();
-      } catch (ignored) {
-        snapshot = null;
-      }
-      if (error && error.message === "operation_timeout") {
-        const activeRequestId = Number(withDefault(snapshot && snapshot.active_request_id, 0));
-        const activeStage = String(withDefault(snapshot && snapshot.stage, "idle"));
-        if (activeRequestId === Number(requestId) && otaStageIsActive(activeStage)) {
-          setStatus("OTA still in progress. Use Refresh to monitor progress.", "warn");
-          return;
-        }
-      }
-      setStatus("OTA failed: " + error.message, "error");
-    } finally {
-      otaSubmitInFlight = false;
-      if (ui.otaSubmitBtn) {
-        ui.otaSubmitBtn.disabled = false;
-      }
-    }
-  }
-
-  bind(ui.refreshAllBtn, "click", refreshAll);
-  bind(ui.networkRefreshBtn, "click", submitNetworkRefresh);
-  bind(ui.networkScanBtn, "click", scanNetworks);
-  bind(ui.wifiConnectForm, "submit", submitWifiConnect);
-  bind(ui.deviceJoinForm, "submit", function (event) {
-    event.preventDefault();
-  });
-  bind(ui.deviceJoinBtn, "click", submitDeviceJoin);
-  bind(ui.configForm, "submit", submitConfig);
-  bind(ui.otaForm, "submit", submitOta);
-  bind(ui.removeConfirmBtn, "click", function () {
-    if (!pendingRemoveRequest) {
-      return;
-    }
-    const request = pendingRemoveRequest;
-    const forceRemove = Boolean(ui.removeForceCheckbox.checked);
-    hideRemoveConfirm();
-    submitDeviceRemove(request.shortAddr, forceRemove);
-  });
-  bind(ui.removeCancelBtn, "click", function () {
-    hideRemoveConfirm();
-    setStatus("Removal canceled", "warn");
-  });
-  bind(ui.wifiScanBody, "click", function (event) {
-    const row = event.target.closest("tr");
-    if (!row) {
-      return;
-    }
-    const ssid = row.getAttribute("data-ssid");
-    if (!ssid) {
-      return;
-    }
-    ui.wifiSsid.value = ssid;
-  });
-  bind(ui.devicesBody, "click", function (event) {
-    const target = event.target;
-    if (!(target instanceof HTMLButtonElement)) {
-      return;
-    }
-    const removeText = target.getAttribute("data-device-remove");
-    if (removeText) {
-      const shortAddrRemove = Number(removeText);
-      if (!Number.isFinite(shortAddrRemove)) {
-        return;
-      }
-      requestDeviceRemove(shortAddrRemove);
-      return;
-    }
-    const addrText = target.getAttribute("data-device-toggle");
-    const nextPowerText = target.getAttribute("data-next-power");
-    if (!addrText || !nextPowerText) {
-      return;
-    }
-    const shortAddr = Number(addrText);
-    const nextPower = nextPowerText === "true";
-    if (!Number.isFinite(shortAddr)) {
-      return;
-    }
-    log("device-toggle click", shortAddr, nextPower ? "ON" : "OFF");
-    submitDevicePower(shortAddr, nextPower);
-  });
-
-  const loginForm = byId("login-form");
-  const loginPassword = byId("login-password");
-  const loginSubmit = byId("login-submit");
-  const appRoot = byId("app-root");
-  const logoutBtn = byId("logout-btn");
-  const gate = {
-    root: byId("login-gate"),
-    title: byId("gate-title"),
-    message: byId("login-message"),
-    addressWarning: byId("address-warning"),
-    addressLink: byId("address-link"),
-    // One of these is shown at a time.
-    views: {
-      signIn: loginForm,
-      setup: byId("setup-form"),
-      press: byId("setup-press"),
-      expired: byId("setup-expired"),
-      wifi: byId("setup-wifi"),
-      done: byId("setup-done"),
-    },
-  };
-  const setup = {
-    codeOk: byId("setup-code-ok"),
-    codeRow: byId("setup-code-row"),
-    code: byId("setup-code"),
-    password: byId("setup-password"),
-    repeat: byId("setup-repeat"),
-    networks: byId("setup-networks"),
-    rescan: byId("setup-rescan"),
-    ssidRow: byId("setup-ssid-row"),
-    ssid: byId("setup-ssid"),
-    wifiPasswordRow: byId("setup-wifi-password-row"),
-    wifiPassword: byId("setup-wifi-password"),
-    wifiSubmit: byId("setup-wifi-submit"),
-    wifiSkip: byId("setup-wifi-skip"),
-    openLink: byId("setup-open"),
-    doneBack: byId("setup-done-back"),
-  };
-  const setupPressMs = 120000;
-  const setupPressPollMs = 1500;
   const wifiConnectTimeoutMs = 40000;
-  let appStarted = false;
+  const noShortAddr = 0xffff; // a saved device the gateway has not heard from since it started
+  const lowBatteryPercent = 15;
 
   // [Ukrainian, English]. {name} is replaced by a value.
   const TEXTS = {
@@ -1376,6 +110,190 @@
       "Зв’язок зі шлюзом перервався. Якщо його мережа зникла, він уже підключився до «{ssid}».",
       "The connection to the gateway was lost. If its network is gone, it has joined “{ssid}”.",
     ],
+
+    sections: ["Розділи", "Sections"],
+    devicesTitle: ["Пристрої", "Devices"],
+    networkTitle: ["Мережа", "Network"],
+    updatesTitle: ["Оновлення", "Updates"],
+    settingsTitle: ["Параметри", "Settings"],
+    signOut: ["Вийти", "Sign out"],
+    close: ["Закрити", "Close"],
+    cancel: ["Скасувати", "Cancel"],
+    save: ["Зберегти", "Save"],
+    state: ["Стан", "State"],
+    loading: ["Завантажую…", "Loading…"],
+
+    switchKind: ["Вимикач", "Switch"],
+    temperatureKind: ["Температура", "Temperature"],
+    motionKind: ["Рух", "Motion"],
+    contactKind: ["Двері або вікно", "Door or window"],
+    otherKind: ["Пристрій", "Device"],
+    stateOn: ["Увімкнено", "On"],
+    stateOff: ["Вимкнено", "Off"],
+    turningOn: ["Вмикаю…", "Turning on…"],
+    turningOff: ["Вимикаю…", "Turning off…"],
+    motionYes: ["Є рух", "Motion"],
+    motionNo: ["Немає руху", "No motion"],
+    contactOpen: ["Відчинено", "Open"],
+    contactClosed: ["Зачинено", "Closed"],
+    noLink: ["Немає зв’язку", "No connection"],
+    online: ["На зв’язку", "Connected"],
+    notResponding: ["Не відповідає", "Not responding"],
+    noRecentData: ["Давно немає даних", "No recent data"],
+    removing: ["Видаляється…", "Being removed…"],
+    tamper: ["Корпус відкрито", "Case opened"],
+    battery: ["Батарея", "Battery"],
+    batteryLevel: ["Батарея {percent}%", "Battery {percent}%"],
+    batteryLow: ["Батарея розряджена", "Battery low"],
+
+    allOnline: ["Усі пристрої на зв’язку", "All devices are connected"],
+    noDevices: ["Пристроїв ще немає", "No devices yet"],
+    noDevicesHelp: ["Натисніть «Додати», щоб підключити перший.", "Press “Add” to connect the first one."],
+    oneOffline: ["Один пристрій не відповідає", "One device is not responding"],
+    manyOffline: ["Не відповідають пристрої: {count}", "Devices not responding: {count}"],
+    oneStale: ["Один пристрій давно не надсилав даних", "One device has sent no data for a while"],
+    manyStale: ["Давно не надсилали даних пристрої: {count}", "Devices that sent no data for a while: {count}"],
+    andMore: ["{names} і ще {count}", "{names} and {count} more"],
+    alsoStale: ["Давно немає даних: {names}.", "No recent data: {names}."],
+    restOnline: ["Решта {count} на зв’язку.", "The other {count} are connected."],
+    oneRestOnline: ["Ще один на зв’язку.", "The other one is connected."],
+    gatewayLost: ["Шлюз не відповідає", "The gateway does not respond"],
+    listUnreadable: ["Не вдалося прочитати список пристроїв", "The list of devices could not be read"],
+    gatewayLostHelp: ["Показую останні відомі дані й пробую ще раз.", "Showing the last known data and trying again."],
+
+    add: ["Додати", "Add"],
+    addDevice: ["Додати пристрій", "Add a device"],
+    joinIntro: [
+      "Увімкніть на пристрої режим підключення: зазвичай треба кілька секунд тримати його кнопку. Потім почніть пошук.",
+      "Put the device into pairing mode: usually you hold its button for a few seconds. Then start the search.",
+    ],
+    searchTime: ["Скільки шукати", "Search for"],
+    minute1: ["1 хвилину", "1 minute"],
+    minutes2: ["2 хвилини", "2 minutes"],
+    minutes4: ["4 хвилини", "4 minutes"],
+    startSearch: ["Почати пошук", "Start the search"],
+    startingSearch: ["Починаю пошук…", "Starting the search…"],
+    joinSearching: ["Шукаю нові пристрої. Це вікно можна закрити.", "Searching for new devices. You can close this window."],
+    secondsLeft: ["Залишилося {seconds} с", "{seconds} s left"],
+    seconds: ["{seconds} с", "{seconds} s"],
+    joinFound: ["Пошук завершено. Знайдено нових пристроїв: {count}.", "The search is over. New devices found: {count}."],
+    joinNothing: [
+      "Нових пристроїв не знайдено. Піднесіть пристрій ближче до шлюзу й спробуйте ще раз.",
+      "No new devices found. Move the device closer to the gateway and try again.",
+    ],
+    joinFailed: ["Не вдалося почати пошук: {reason}", "Could not start the search: {reason}"],
+
+    address: ["Адреса", "Address"],
+    model: ["Модель", "Model"],
+    manufacturer: ["Виробник", "Manufacturer"],
+    signal: ["Сигнал", "Signal"],
+    control: ["Керування", "Control"],
+    turnOn: ["Увімкнути", "Turn on"],
+    turnOff: ["Вимкнути", "Turn off"],
+    notConfirmed: ["{device}: пристрій не підтвердив команду.", "{device}: the device did not confirm the command."],
+    powerFailed: ["{device}: команду не виконано: {reason}", "{device}: the command failed: {reason}"],
+    removeDevice: ["Видалити пристрій", "Remove the device"],
+    removeQuestion: ["Видалити пристрій зі шлюзу? Щоб повернути його, доведеться підключати заново.", "Remove the device from the gateway? To use it again, you will have to add it anew."],
+    removeForce: ["Видалити, навіть якщо пристрій не відповість", "Remove it even if the device does not answer"],
+    remove: ["Видалити", "Remove"],
+    removeSent: ["Шлюз видаляє пристрій.", "The gateway is removing the device."],
+    removeFailed: ["Не вдалося видалити: {reason}", "Could not remove it: {reason}"],
+
+    homeWifi: ["Домашній Wi-Fi", "Home Wi-Fi"],
+    savedNetwork: ["Збережена мережа", "Saved network"],
+    notSaved: ["Не збережено", "None"],
+    mqttServer: ["Сервер MQTT", "MQTT server"],
+    linkUp: ["Підключено", "Connected"],
+    linkDown: ["Не підключено", "Not connected"],
+    turnedOff: ["Вимкнено", "Turned off"],
+    checkNow: ["Перевірити зараз", "Check now"],
+    checked: ["Стан мережі оновлено.", "The network state is up to date."],
+    changeNetwork: ["Підключити до іншої мережі", "Connect to another network"],
+    findNetworks: ["Знайти мережі", "Find networks"],
+    chooseNew: ["Виберіть мережу.", "Choose a network."],
+    rememberNetwork: ["Запам’ятати мережу", "Remember the network"],
+    networkLost: [
+      "Зв’язок зі шлюзом перервався. Якщо він перейшов до «{ssid}», підключіться до тієї самої мережі.",
+      "The connection to the gateway was lost. If it has moved to “{ssid}”, join the same network.",
+    ],
+
+    firmware: ["Прошивка", "Firmware"],
+    installedVersion: ["Встановлена версія", "Installed version"],
+    newVersion: ["Нова версія", "New version"],
+    downloadProgress: ["Завантаження", "Download"],
+    installUpdate: ["Встановити оновлення", "Install an update"],
+    updateFile: ["Файл оновлення", "Update file"],
+    updateFileHint: ["Підписаний файл ota-manifest.json", "The signed ota-manifest.json file"],
+    chooseFile: ["Вибрати файл", "Choose a file"],
+    install: ["Встановити", "Install"],
+    otaIdle: ["Оновлення не запущене", "No update is running"],
+    otaQueued: ["Готуюся до завантаження…", "Preparing to download…"],
+    otaDownloading: ["Завантажую: {percent}%", "Downloading: {percent}%"],
+    otaDownloadingBytes: ["Завантажую: {size} КБ", "Downloading: {size} KB"],
+    otaSwitching: ["Перевірено, перемикаю на нову версію…", "Verified, switching to the new version…"],
+    otaRebooting: ["Встановлено, шлюз перезапускається…", "Installed, the gateway is restarting…"],
+    otaFailedState: ["Останнє оновлення не вдалося: {reason}", "The last update failed: {reason}"],
+    otaKeepPower: ["Не вимикайте живлення шлюзу.", "Do not turn off the gateway."],
+    otaChooseFile: ["Виберіть файл оновлення.", "Choose the update file."],
+    otaFailed: ["Оновлення не встановлено: {reason}", "The update was not installed: {reason}"],
+    otaRestart: [
+      "Оновлення встановлено. Шлюз перезапуститься сам, після цього треба буде увійти знову.",
+      "The update is installed. The gateway restarts by itself; after that you will have to sign in again.",
+    ],
+    otaRolledBack: [
+      "Шлюз перезапустився, але працює попередня версія. Нова, імовірно, не змогла запуститися.",
+      "The gateway has restarted with the previous version. The new one probably could not start.",
+    ],
+    otaUnknown: [
+      "Не вдалося дізнатися, чим закінчилося оновлення. Перевірте встановлену версію вище.",
+      "The result of the update is not known. Check the installed version above.",
+    ],
+    otaDone: ["Оновлення встановлено.", "The update is installed."],
+
+    deviceCommands: ["Команди пристроям", "Device commands"],
+    commandTimeout: ["Чекати на відповідь, мс", "Wait for an answer, ms"],
+    commandRetries: ["Повторних спроб, від 0 до 5", "Retries, from 0 to 5"],
+    timeoutInvalid: ["Час очікування має бути цілим числом, більшим за нуль.", "The waiting time must be a whole number above zero."],
+    retriesInvalid: ["Повторних спроб може бути від 0 до 5.", "The number of retries must be from 0 to 5."],
+    saved: ["Збережено.", "Saved."],
+    saveFailed: ["Не вдалося зберегти: {reason}", "Could not save: {reason}"],
+    technicalDetails: ["Технічні подробиці", "Technical details"],
+    lastCommand: ["Остання команда", "Last command"],
+    command0: ["Ще не було", "None yet"],
+    command1: ["Виконано", "Done"],
+    command2: ["Немає відповіді", "No answer"],
+    command3: ["Помилка", "Failed"],
+    reconnectFailures: ["Невдалі підключення до Wi-Fi", "Failed Wi-Fi connections"],
+    revisions: ["Ревізії: пристрої / мережа / параметри", "Revisions: devices / network / settings"],
+    lastRequest: ["Останній запит", "Last request"],
+    signOutFailed: ["Не вдалося вийти: {reason}", "Could not sign out: {reason}"],
+    loadFailed: ["Не вдалося отримати дані: {reason}", "Could not load the data: {reason}"],
+    pageError: ["Помилка на сторінці: {reason}", "Page error: {reason}"],
+
+    // Reasons, by the gateway's error code. An unknown code is shown as it is.
+    noAnswer: ["шлюз не відповідає", "the gateway does not respond"],
+    err_read_only: ["за цією адресою можна лише переглядати дані", "at this address you can only view data"],
+    err_operation_timeout: ["шлюз не встиг відповісти", "the gateway took too long"],
+    err_no_capacity: ["шлюзу бракує вільної пам’яті, спробуйте трохи пізніше", "the gateway is short of memory, try again a little later"],
+    err_busy: ["шлюз зайнятий, спробуйте ще раз", "the gateway is busy, try again"],
+    err_unauthenticated: ["сеанс завершився", "the session has ended"],
+    err_invalid_json: ["відповідь шлюзу пошкоджена", "the gateway's answer is damaged"],
+    err_failed: ["шлюз повідомив про помилку", "the gateway reported an error"],
+    err_join_failed: [
+      "якщо мережа шлюзу для налаштування ще працює, спершу підключіть його до Wi-Fi",
+      "if the gateway's own setup network is still on, connect it to Wi-Fi first",
+    ],
+    err_init_failed: ["не вдалося запустити клієнт", "the client could not start"],
+    err_start_failed: ["не вдалося запустити клієнт", "the client could not start"],
+    err_subscribe_failed: ["сервер не дозволив підписатися на команди", "the server refused the command subscription"],
+    err_not_manifest: ["це не файл оновлення", "this is not an update file"],
+    err_download_failed: ["не вдалося завантажити файл", "the download failed"],
+    err_verify_failed: ["завантажений файл пошкоджено", "the downloaded file is damaged"],
+    err_apply_failed: ["не вдалося записати нову версію", "the new version could not be written"],
+    err_invalid_signature: ["підпис файлу неправильний", "the file's signature is wrong"],
+    err_signature_required: ["файл не підписано", "the file is not signed"],
+    err_downgrade_rejected: ["ця версія не новіша за встановлену", "this version is not newer than the installed one"],
+    err_other_device: ["файл призначено для іншого пристрою", "the file is for a different device"],
   };
 
   function initialLanguage() {
@@ -1391,26 +309,1449 @@
   }
 
   let language = initialLanguage();
-  let gateState = { view: "signIn", message: "", values: {}, isError: false };
-
   function text(key, values) {
     const entry = TEXTS[key];
     if (!entry) {
       return "";
     }
     return entry[language === "uk" ? 0 : 1].replace(/\{(\w+)\}/g, function (_match, name) {
-      return String(withDefault(values && values[name], ""));
+      const value = withDefault(values && values[name], "");
+      return String(typeof value === "function" ? value() : value); // a function: a value that is translated too
     });
   }
 
-  function renderGateTexts() {
-    document.documentElement.lang = gate.root.hidden ? "en" : language; // the rest is English until #74
+  const byteLength = (value) => new TextEncoder().encode(value).length;
+
+  // --- Messages -----------------------------------------------------------
+
+  const errorAliases = {
+    project_mismatch: "other_device",
+    board_mismatch: "other_device",
+    chip_target_mismatch: "other_device",
+    schema_mismatch: "other_device",
+    manifest_invalid: "not_manifest",
+    invalid_ota_manifest: "not_manifest",
+    invalid_ota_request: "not_manifest",
+    invalid_url: "not_manifest",
+    command_rejected: "busy",
+    internal_error: "failed",
+    ota_error: "failed",
+    remove_failed: "failed",
+    scan_failed: "failed",
+    connect_failed: "failed",
+    snapshot_unavailable: "failed",
+  };
+
+  function codeText(code) {
+    const name = /_queue_full$/.test(code) ? "busy" : errorAliases[code] || code;
+    return text("err_" + name) || code;
+  }
+
+  // For the {reason} of a message: translated again when the language changes.
+  function reason(error) {
+    const code = String((error && error.message) || error || "unknown");
+    return function () {
+      if (TEXTS["err_" + code] || !isConnectionError(error)) {
+        return codeText(code);
+      }
+      return text("noAnswer");
+    };
+  }
+
+  const toastElement = byId("toast");
+  let toastTimer = null;
+
+  function toast(key, isError, values) {
+    const message = text(key, values);
+    log("message:", message);
+    // An open dialog covers everything outside it.
+    (document.querySelector("dialog[open]") || document.body).append(toastElement);
+    toastElement.hidden = false;
+    toastElement.classList.toggle("error", Boolean(isError));
+    toastElement.textContent = message;
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(hideToast, isError ? 8000 : 4000);
+  }
+
+  function hideToast() {
+    toastElement.hidden = true;
+  }
+
+  // Messages next to a form. They stay, so they follow the language.
+  const notes = new Map();
+
+  function setNote(element, key, isError, values) {
+    notes.set(element, { key: key, values: values });
+    element.classList.toggle("error", Boolean(isError));
+    setText(element, text(key, values));
+  }
+
+  // Leaves an unchanged text alone: screen readers announce every change.
+  function setText(element, value) {
+    if (element.textContent !== value) {
+      element.textContent = value;
+    }
+  }
+
+  function setDebug(message) {
+    const line = new Date().toLocaleTimeString() + " " + String(message);
+    log("debug:", line);
+    byId("tech-request").textContent = line;
+  }
+
+  function bind(element, eventName, handler) {
+    if (!element) {
+      log("Missing UI element for event:", eventName);
+      return;
+    }
+    element.addEventListener(eventName, handler);
+  }
+
+  window.addEventListener("error", function (event) {
+    log("window error:", event.message, "at", event.filename + ":" + event.lineno);
+    toast("pageError", true, { reason: event.message });
+  });
+  window.addEventListener("unhandledrejection", function (event) {
+    log("unhandled rejection:", event.reason);
+    toast("pageError", true, { reason: (event.reason && event.reason.message) || event.reason });
+  });
+
+  // Session state for the v1 control plane. The legacy /api/* surface this
+  // UI calls is authenticated in production exactly like the v1 routes, so
+  // every mutation needs the CSRF token that GET /api/v1/auth/session
+  // hands out alongside the session cookie.
+  let csrfToken = "";
+  let sessionActive = false;
+  let gatewayOrigin = ""; // the one address the gateway accepts commands from
+
+  // Sessions end while the page is open (timeout, device restart), and signing
+  // in from another tab replaces the CSRF token.
+  async function requestJson(url, options) {
+    const sentToken = csrfToken; // another request may refresh it meanwhile
+    try {
+      return await sendJson(url, options);
+    } catch (error) {
+      if (url === "/api/v1/auth/login" || url === "/api/v1/auth/session") {
+        throw error;
+      }
+      if (error && error.status === 401 && sessionActive) {
+        showLogin("sessionEnded", false);
+      }
+      if (error && error.message === "csrf_or_origin_invalid") {
+        const session = await sendJson("/api/v1/auth/session");
+        const token = String(withDefault(session && session.csrf_token, ""));
+        if (token === sentToken) {
+          const refused = new Error("read_only");
+          refused.code = "read_only";
+          renderAddressWarning();
+          throw refused;
+        }
+        csrfToken = token;
+        return await sendJson(url, options);
+      }
+      throw error;
+    }
+  }
+
+  async function sendJson(url, options) {
+    log("request:start", url, options && options.method ? options.method : "GET");
+    setDebug("request:start " + String(options && options.method ? options.method : "GET") + " " + url);
+    const requestOptions = Object.assign({ cache: "no-store", credentials: "same-origin" }, options || {});
+    const requestMethod = String(requestOptions.method || "GET").toUpperCase();
+    if (requestMethod !== "GET" && csrfToken) {
+      requestOptions.headers = Object.assign({}, requestOptions.headers || {}, { "X-CSRF-Token": csrfToken });
+    }
+    const timeoutCandidate = Number(withDefault(requestOptions.timeoutMs, defaultHttpTimeoutMs));
+    const timeoutMs = Number.isFinite(timeoutCandidate) && timeoutCandidate > 0 ? timeoutCandidate : defaultHttpTimeoutMs;
+    delete requestOptions.timeoutMs;
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (controller !== null) {
+      requestOptions.signal = controller.signal;
+    }
+
+    let response;
+    let text = "";
+    let raceTimeoutHandle = null;
+    try {
+      const fetchPromise = fetch(url, requestOptions);
+      const timeoutPromise = new Promise(function (_resolve, reject) {
+        raceTimeoutHandle = window.setTimeout(function () {
+          if (controller !== null) {
+            controller.abort();
+          }
+          const timeoutError = new Error("request_timeout");
+          timeoutError.code = "timeout";
+          reject(timeoutError);
+        }, timeoutMs);
+      });
+      response = await Promise.race([fetchPromise, timeoutPromise]);
+      text = await response.text();
+      setDebug("request:response " + String(response.status) + " " + url);
+    } catch (error) {
+      if (error && error.name === "AbortError") {
+        const timeoutError = new Error("request_timeout");
+        timeoutError.code = "timeout";
+        setDebug("request:timeout " + url);
+        throw timeoutError;
+      }
+      setDebug("request:error " + url + " " + String(error && error.message ? error.message : error));
+      throw error;
+    } finally {
+      if (raceTimeoutHandle !== null) {
+        window.clearTimeout(raceTimeoutHandle);
+      }
+    }
+
+    log("request:response", url, response.status, text);
+    let payload = {};
+    if (text) {
+      try {
+        payload = JSON.parse(text);
+      } catch (_error) {
+        payload = { error: "invalid_json" };
+      }
+    }
+
+    if (!response.ok) {
+      gatewayOrigin = response.headers.get("X-Gateway-Origin") || gatewayOrigin;
+      const reason = payload && payload.error ? payload.error : "request_failed";
+      const error = new Error(reason);
+      error.status = response.status;
+      error.retryAfter = Number(response.headers.get("Retry-After")) || 0;
+      error.payload = payload;
+      error.setup = response.headers.get("X-Setup") || "";
+      throw error;
+    }
+
+    if (payload.error === "invalid_json") {
+      throw refusal("invalid_json");
+    }
+    return payload;
+  }
+
+  function sleep(ms) {
+    return new Promise(function (resolve) {
+      window.setTimeout(resolve, ms);
+    });
+  }
+
+  function extractRequestId(payload) {
+    const requestId = Number(withDefault(payload && payload.request_id, payload && payload.correlation_id));
+    if (!Number.isFinite(requestId) || requestId <= 0) {
+      throw new Error("invalid_request_id");
+    }
+    return requestId;
+  }
+
+  // The gateway did not answer. Browsers word this differently, so the text of
+  // the error says nothing.
+  function isConnectionError(error) {
+    return Boolean(error) && !error.status && error.code !== "read_only";
+  }
+
+  async function pollNetworkResult(requestId, timeoutMs, pollIntervalMs, onPending) {
+    const startedAt = Date.now();
+    const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5000;
+    const interval = Number.isFinite(pollIntervalMs) && pollIntervalMs > 0 ? pollIntervalMs : 150;
+
+    while (Date.now() - startedAt <= timeout) {
+      let result = null;
+      try {
+        result = await requestJson(
+          "/api/network/result?request_id=" + String(requestId) + "&_ts=" + String(Date.now()),
+          { method: "GET", timeoutMs: pollHttpTimeoutMs }
+        );
+      } catch (error) {
+        if (isConnectionError(error)) {
+          await sleep(interval);
+          continue;
+        }
+        throw error;
+      }
+      if (Boolean(result.ready)) {
+        return result;
+      }
+      if (typeof onPending === "function") {
+        onPending(result);
+      }
+      await sleep(interval);
+    }
+
+    throw new Error("operation_timeout");
+  }
+
+  // --- Devices ------------------------------------------------------------
+
+  const summaryTitle = byId("summary-title");
+  const summaryText = byId("summary-text");
+  const joinUi = {
+    open: byId("join-open"),
+    openText: byId("join-open-text"),
+    dialog: byId("join-dialog"),
+    note: byId("join-note"),
+    left: byId("join-left"),
+    form: byId("join-form"),
+    submit: byId("join-submit"),
+    found: byId("join-found"),
+  };
+  const deviceUi = {
+    dialog: byId("device-dialog"),
+    title: byId("device-title"),
+    view: byId("device-view"),
+    facts: byId("device-facts"),
+    control: byId("device-control"),
+    on: byId("device-on"),
+    off: byId("device-off"),
+    remove: byId("device-remove"),
+    removeForm: byId("remove-form"),
+    removeForce: byId("remove-force"),
+  };
+  let devicesData = null; // the last answer of /api/devices
+  let devicesLoadInFlight = false;
+  let devicesLoadInFlightSince = 0;
+  let devicesFailures = 0;
+  let devicesUnreadable = false;
+  let joinPollTimer = null;
+  let joinSubmitInFlight = false;
+  let joinKnown = null; // addresses known before the search; null: no search was started here
+  let shownDevice = null; // deviceKey() of the device in the dialog
+  const pendingPower = new Map(); // short address -> { on, startedAt }
+  const seenOn = new Set(); // short addresses of devices that have been on
+  const tiles = new Map();
+
+  const deviceList = () => (devicesData && Array.isArray(devicesData.devices) ? devicesData.devices : []);
+  const hasAddress = (device) => device.short_addr !== noShortAddr;
+  const deviceKey = (device) => (hasAddress(device) ? "a" + device.short_addr : "i" + deviceList().indexOf(device));
+  const shownInDialog = () => deviceList().find((device) => deviceKey(device) === shownDevice);
+  const addressText = (device) =>
+    hasAddress(device) ? "0x" + Number(device.short_addr).toString(16).toUpperCase().padStart(4, "0") : "";
+
+  // The gateway does not say what a device is, so its data has to tell.
+  function deviceKind(device) {
+    const contact = device.contact || {};
+    if (contact.state === "open" || contact.state === "closed") {
+      return "contact";
+    }
+    if (device.occupancy === "occupied" || device.occupancy === "not_occupied") {
+      return "motion";
+    }
+    // A plug may measure temperature too. Once seen on, it stays a switch.
+    if (device.power_on) {
+      seenOn.add(device.short_addr);
+    }
+    if (seenOn.has(device.short_addr) && hasAddress(device)) {
+      return "switch";
+    }
+    if (Number.isFinite(device.temperature_c)) {
+      return "temperature";
+    }
+    // Something on a battery that has reported nothing yet is hardly a switch.
+    return Number.isFinite(device.battery && device.battery.percent) ? "other" : "switch";
+  }
+
+  function deviceName(device) {
+    const address = addressText(device);
+    const kind = text(deviceKind(device) + "Kind");
+    return address ? kind + ", " + address : kind;
+  }
+
+  function temperatureText(value) {
+    const options = { minimumFractionDigits: 1, maximumFractionDigits: 1 };
+    return Number(value).toLocaleString(language, options) + " °C";
+  }
+
+  function deviceValue(device, kind) {
+    const pending = pendingPower.get(device.short_addr);
+    if (pending) {
+      return text(pending.on ? "turningOn" : "turningOff");
+    }
+    if (!device.online) {
+      return text("noLink");
+    }
+    switch (kind) {
+      case "temperature":
+        return temperatureText(device.temperature_c);
+      case "contact":
+        return text(device.contact.state === "open" ? "contactOpen" : "contactClosed");
+      case "motion":
+        return text(device.occupancy === "occupied" ? "motionYes" : "motionNo");
+      case "switch":
+        return text(device.power_on ? "stateOn" : "stateOff");
+      default:
+        return text("online");
+    }
+  }
+
+  // The line at the bottom of a tile: what needs attention, else the battery.
+  function deviceNote(device) {
+    const percent = device.battery ? device.battery.percent : null;
+    const temperature =
+      Number.isFinite(device.temperature_c) && deviceKind(device) !== "temperature" ? temperatureText(device.temperature_c) : "";
+    const level = Number.isFinite(percent) ? text("batteryLevel", { percent: percent }) : "";
+    const low = Boolean(device.contact && device.contact.battery_low) || (level && percent <= lowBatteryPercent);
+    if (device.force_remove_armed) {
+      return { warn: true, text: text("removing") };
+    }
+    if (!device.online) {
+      return { warn: true, text: text("notResponding") };
+    }
+    if (device.contact && device.contact.tamper) {
+      return { warn: true, text: text("tamper") };
+    }
+    if (device.stale) {
+      return { warn: true, text: text("noRecentData") };
+    }
+    if (low) {
+      return { warn: true, text: level || text("batteryLow") };
+    }
+    return { warn: false, text: [temperature, level].filter(Boolean).join(", ") || text("online") };
+  }
+
+  function createTile() {
+    const element = document.createElement("article");
+    element.className = "tile";
+    element.innerHTML =
+      '<div class="tile-top"><svg class="icon" aria-hidden="true"><use /></svg><button type="button" class="switch" role="switch"></button></div>' +
+      '<button type="button" class="tile-open"><span class="tile-name"></span><strong></strong><span class="tile-foot"></span></button>';
+    const tile = {
+      device: null,
+      element: element,
+      icon: element.querySelector("use"),
+      toggle: element.querySelector(".switch"),
+      open: element.querySelector(".tile-open"),
+      name: element.querySelector(".tile-name"),
+      value: element.querySelector("strong"),
+      foot: element.querySelector(".tile-foot"),
+    };
+    tile.toggle.addEventListener("click", function () {
+      setPower(tile.device, tile.toggle.getAttribute("aria-checked") !== "true");
+    });
+    tile.open.addEventListener("click", function () {
+      openDevice(tile.device);
+    });
+    return tile;
+  }
+
+  function updateTile(tile, device) {
+    const kind = deviceKind(device);
+    const pending = pendingPower.get(device.short_addr);
+    const on = pending ? pending.on : Boolean(device.power_on);
+    const isSwitch = kind === "switch";
+    const note = deviceNote(device);
+    tile.device = device;
+    tile.element.classList.toggle("on", isSwitch && on && Boolean(device.online || pending));
+    tile.icon.setAttribute("href", "#i-" + (isSwitch ? "power" : kind));
+    tile.toggle.hidden = !isSwitch || !hasAddress(device);
+    tile.toggle.disabled = Boolean(pending);
+    tile.toggle.setAttribute("aria-checked", String(on));
+    tile.toggle.setAttribute("aria-label", deviceName(device));
+    setText(tile.name, deviceName(device));
+    setText(tile.value, deviceValue(device, kind));
+    setText(tile.foot, note.text);
+    tile.foot.classList.toggle("warn", note.warn);
+  }
+
+  // Tiles are updated in place: the list is polled every few seconds, and a
+  // rebuilt tile would lose the focus and swallow a tap that is under way.
+  function renderDevices() {
+    const used = new Set();
+    deviceList().forEach(function (device, index) {
+      const key = deviceKey(device);
+      let tile = tiles.get(key);
+      if (!tile) {
+        tile = createTile();
+        tiles.set(key, tile);
+      }
+      used.add(key);
+      updateTile(tile, device);
+      const place = byId("tiles").children[index];
+      if (place !== tile.element) {
+        byId("tiles").insertBefore(tile.element, place || null);
+      }
+    });
+    tiles.forEach(function (tile, key) {
+      if (!used.has(key)) {
+        tile.element.remove();
+        tiles.delete(key);
+      }
+    });
+    renderSummary();
+    renderJoin();
+    renderDeviceDialog();
+  }
+
+  function renderSummary() {
+    const devices = deviceList();
+    const offline = devices.filter((device) => !device.online);
+    const stale = devices.filter((device) => device.online && device.stale);
+    const rest = devices.length - offline.length - stale.length;
+    const names = function (list) {
+      const first = list.slice(0, 3).map(deviceName).join("; ");
+      return list.length > 3 ? text("andMore", { names: first, count: list.length - 3 }) : first;
+    };
+    let title = "allOnline";
+    let details = "";
+    let troubled = [];
+    if (devicesFailures >= 2) {
+      title = "gatewayLost";
+      details = text("gatewayLostHelp");
+    } else if (devicesUnreadable) {
+      title = "listUnreadable";
+    } else if (!devicesData) {
+      title = "loading";
+    } else if (devices.length === 0) {
+      title = "noDevices";
+      details = text("noDevicesHelp");
+    } else if (offline.length > 0) {
+      troubled = offline;
+      title = offline.length === 1 ? "oneOffline" : "manyOffline";
+    } else if (stale.length > 0) {
+      troubled = stale;
+      title = stale.length === 1 ? "oneStale" : "manyStale";
+    }
+    if (troubled.length > 0) {
+      const parts = [names(troubled) + "."];
+      if (troubled === offline && stale.length > 0) {
+        parts.push(text("alsoStale", { names: names(stale) }));
+      }
+      if (rest > 0) {
+        parts.push(text(rest === 1 ? "oneRestOnline" : "restOnline", { count: rest }));
+      }
+      details = parts.join(" ");
+    }
+    setText(summaryTitle, text(title, { count: troubled.length }));
+    summaryTitle.classList.toggle("warn", troubled.length > 0 || title === "gatewayLost" || title === "listUnreadable");
+    setText(summaryText, details);
+  }
+
+  async function loadDevices() {
+    if (devicesLoadInFlight) {
+      return;
+    }
+    const startedAt = Date.now();
+    devicesLoadInFlight = true;
+    devicesLoadInFlightSince = startedAt;
+    try {
+      devicesData = await requestJson("/api/devices", { method: "GET", timeoutMs: pollHttpTimeoutMs });
+      devicesFailures = 0;
+      devicesUnreadable = false;
+      settlePendingPower();
+      renderDevices();
+    } catch (error) {
+      if (isConnectionError(error)) {
+        devicesFailures += 1;
+        renderSummary();
+      } else if (error.message === "invalid_json") {
+        devicesUnreadable = true;
+        renderSummary();
+      }
+      throw error;
+    } finally {
+      if (devicesLoadInFlightSince === startedAt) {
+        devicesLoadInFlight = false;
+      }
+    }
+  }
+
+  // The gateway sends a command again before it gives up.
+  function powerFeedbackMs() {
+    const timeout = Number(withDefault(configData && configData.command_timeout_ms, 5000));
+    const retries = Number(withDefault(configData && configData.max_command_retries, 1));
+    return Math.max(8000, timeout * (retries + 1) + 3000);
+  }
+
+  function settlePendingPower() {
+    pendingPower.forEach(function (pending, shortAddr) {
+      const device = deviceList().find((entry) => entry.short_addr === shortAddr);
+      const expired = Date.now() - pending.startedAt > powerFeedbackMs();
+      if (!device || Boolean(device.power_on) === pending.on) {
+        pendingPower.delete(shortAddr);
+      } else if (expired) {
+        pendingPower.delete(shortAddr);
+        toast("notConfirmed", true, { device: deviceName(device) });
+      }
+    });
+  }
+
+  async function setPower(device, on) {
+    const shortAddr = device.short_addr;
+    if (pendingPower.has(shortAddr)) {
+      return;
+    }
+    const pending = { on: on, startedAt: Date.now() };
+    pendingPower.set(shortAddr, pending);
+    renderDevices();
+    try {
+      await requestJson("/api/devices/power", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ short_addr: shortAddr, power_on: on }),
+      });
+    } catch (error) {
+      if (pendingPower.get(shortAddr) === pending) {
+        pendingPower.delete(shortAddr);
+      }
+      renderDevices();
+      toast("powerFailed", true, { device: deviceName(device), reason: reason(error) });
+      return;
+    }
+    loadDevices().catch(logFailure);
+  }
+
+  function openDevice(device) {
+    shownDevice = deviceKey(device);
+    showRemoveForm(false);
+    deviceUi.control.open = ["switch", "other"].includes(deviceKind(device));
+    renderDeviceDialog();
+    deviceUi.dialog.showModal();
+  }
+
+  function showRemoveForm(shown) {
+    deviceUi.removeForm.hidden = !shown;
+    deviceUi.view.hidden = shown;
+  }
+
+  function renderDeviceDialog() {
+    if (shownDevice === null) {
+      return;
+    }
+    const device = shownInDialog();
+    if (!device) {
+      deviceUi.dialog.close(); // removed, or it has a new address
+      return;
+    }
+    const kind = deviceKind(device);
+    const note = deviceNote(device);
+    const battery = device.battery || {};
+    const contact = device.contact ? device.contact.state : "";
+    const batteryText = [
+      Number.isFinite(battery.percent) ? battery.percent + "%" : "",
+      Number.isFinite(battery.voltage_mv) ? battery.voltage_mv + " mV" : "",
+    ].filter(Boolean).join(", ");
+    const signalText = [
+      Number.isFinite(device.rssi) ? device.rssi + " dBm" : "",
+      Number.isFinite(device.lqi) ? "LQI " + device.lqi : "",
+    ].filter(Boolean).join(", ");
+    const rows = [
+      ["state", note.warn ? note.text : text("online")],
+      ["switchKind", kind === "switch" || device.power_on ? text(device.power_on ? "stateOn" : "stateOff") : ""],
+      ["contactKind", contact === "open" ? text("contactOpen") : contact === "closed" ? text("contactClosed") : ""],
+      ["motionKind", device.occupancy === "occupied" ? text("motionYes") : device.occupancy === "not_occupied" ? text("motionNo") : ""],
+      ["temperatureKind", Number.isFinite(device.temperature_c) ? temperatureText(device.temperature_c) : ""],
+      ["battery", batteryText],
+      ["signal", signalText],
+      ["manufacturer", device.manufacturer],
+      ["model", device.model],
+      ["address", addressText(device)],
+    ];
+    setText(deviceUi.title, text(kind + "Kind"));
+    deviceUi.control.hidden = !hasAddress(device);
+    deviceUi.remove.hidden = !hasAddress(device);
+    deviceUi.on.disabled = deviceUi.off.disabled = pendingPower.has(device.short_addr);
+    deviceUi.on.setAttribute("aria-pressed", String(Boolean(device.power_on)));
+    deviceUi.off.setAttribute("aria-pressed", String(!device.power_on));
+    deviceUi.remove.disabled = Boolean(device.force_remove_armed);
+    const content = JSON.stringify([language, rows]);
+    if (deviceUi.facts.dataset.content === content) {
+      return;
+    }
+    deviceUi.facts.dataset.content = content;
+    deviceUi.facts.textContent = "";
+    rows.forEach(function (row) {
+      if (row[1]) {
+        const line = document.createElement("div");
+        const name = document.createElement("dt");
+        const value = document.createElement("dd");
+        name.textContent = text(row[0]);
+        value.textContent = row[1];
+        line.append(name, value);
+        deviceUi.facts.append(line);
+      }
+    });
+  }
+
+  async function removeDevice(event) {
+    event.preventDefault();
+    const shortAddr = shownInDialog().short_addr;
+    const force = deviceUi.removeForce.checked;
+    const buttons = deviceUi.removeForm.querySelectorAll("button");
+    buttons.forEach((button) => (button.disabled = true));
+    try {
+      const accepted = await requestJson("/api/devices/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ short_addr: shortAddr, force_remove: force, force_remove_timeout_ms: 5000 }),
+      });
+      const result = await pollNetworkResult(extractRequestId(accepted), 8000, 200);
+      if (!result.ok) {
+        throw refusal(result.error, "remove_failed");
+      }
+      deviceUi.dialog.close();
+      toast("removeSent", false);
+      window.setTimeout(function () {
+        loadDevices().catch(logFailure);
+      }, 1500);
+    } catch (error) {
+      toast("removeFailed", true, { reason: reason(error) });
+    } finally {
+      buttons.forEach((button) => (button.disabled = false));
+    }
+  }
+
+  // The gateway answered, and the answer is no.
+  function refusal(code, fallback) {
+    const error = new Error(String(code || fallback));
+    error.status = 200;
+    return error;
+  }
+
+  function logFailure(error) {
+    log("background request failed:", error && error.message ? error.message : error);
+  }
+
+  // --- Adding a device ----------------------------------------------------
+
+  const joinIsOpen = () => Boolean(devicesData && devicesData.join_window_open);
+
+  function renderJoin() {
+    const open = joinIsOpen();
+    const seconds = Math.max(0, Number(withDefault(devicesData && devicesData.join_window_seconds_left, 0)));
+    setText(joinUi.openText, text(open ? "seconds" : "add", { seconds: seconds }));
+    joinUi.open.setAttribute("aria-label", text("addDevice"));
+    joinUi.form.hidden = open;
+    joinUi.left.hidden = !open;
+    setText(joinUi.left, text("secondsLeft", { seconds: seconds }));
+    const found = joinKnown ? deviceList().filter((device) => hasAddress(device) && !joinKnown.has(device.short_addr)) : [];
+    const names = found.map(deviceName);
+    if (names.join("|") !== joinUi.found.dataset.names) {
+      joinUi.found.dataset.names = names.join("|");
+      joinUi.found.textContent = "";
+      names.forEach(function (name) {
+        const item = document.createElement("li");
+        item.textContent = name;
+        joinUi.found.append(item);
+      });
+    }
+    joinUi.found.hidden = found.length === 0;
+    if (open) {
+      if (joinPollTimer === null) {
+        joinPollTimer = window.setInterval(function () {
+          if (sessionActive) {
+            loadDevices().catch(logFailure);
+          }
+        }, 1000);
+      }
+      joinUi.wasOpen = true;
+      setNote(joinUi.note, "joinSearching", false);
+      return;
+    }
+    if (joinPollTimer !== null) {
+      window.clearInterval(joinPollTimer);
+      joinPollTimer = null;
+    }
+    if (joinUi.wasOpen) {
+      joinUi.wasOpen = false;
+      joinUi.finished = Boolean(joinKnown);
+      setNote(joinUi.note, "joinIntro", false);
+    }
+    if (joinUi.finished) { // a device can still turn up a little later
+      setNote(joinUi.note, found.length > 0 ? "joinFound" : "joinNothing", false, { count: found.length });
+    }
+  }
+
+  function openJoinDialog() {
+    if (!joinIsOpen()) {
+      joinKnown = null;
+      joinUi.finished = false;
+      setNote(joinUi.note, "joinIntro", false);
+    }
+    renderJoin();
+    joinUi.dialog.showModal();
+  }
+
+  async function submitJoin(event) {
+    event.preventDefault();
+    if (joinSubmitInFlight) {
+      return;
+    }
+    joinSubmitInFlight = true;
+    byId("join-title").focus(); // the button is about to be disabled and hidden
+    joinUi.submit.disabled = true;
+    joinUi.finished = false;
+    joinKnown = new Set(deviceList().map((device) => device.short_addr));
+    setNote(joinUi.note, "startingSearch", false);
+    try {
+      const accepted = await requestJson("/api/devices/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ duration_seconds: Number(byId("join-duration").value) }),
+      });
+      const result = await pollNetworkResult(extractRequestId(accepted), 5000, 150);
+      if (!result.ok) {
+        throw refusal(result.error, "join_failed");
+      }
+      devicesData = Object.assign({ devices: [] }, devicesData, {
+        join_window_open: true,
+        join_window_seconds_left: Number(withDefault(result.duration_seconds, byId("join-duration").value)),
+      });
+      renderJoin();
+      loadDevices().catch(logFailure);
+    } catch (error) {
+      if (error && error.message === "join_window_already_open") {
+        loadDevices().catch(logFailure);
+        return;
+      }
+      joinKnown = null;
+      const code = error && error.message === "failed" ? refusal("join_failed") : error;
+      setNote(joinUi.note, "joinFailed", true, { reason: reason(code) });
+    } finally {
+      joinSubmitInFlight = false;
+      joinUi.submit.disabled = false;
+    }
+  }
+
+  // --- Network ------------------------------------------------------------
+
+  let networkData = null;
+  let savedNetwork = null;
+  let wifiBusy = false;
+
+  // The setup page and the network page show the same choice of networks.
+  function wifiForm(prefix, list) {
+    return {
+      list: list,
+      ssidRow: byId(prefix + "-ssid-row"),
+      ssid: byId(prefix + "-ssid"),
+      passwordRow: byId(prefix === "setup" ? "setup-wifi-password-row" : "wifi-password-row"),
+      password: byId(prefix === "setup" ? "setup-wifi-password" : "wifi-password"),
+    };
+  }
+  const homeWifi = wifiForm("wifi", byId("wifi-networks"));
+
+  function selectedNetwork(form) {
+    const radio = form.list.querySelector("input:checked");
+    if (!radio || radio.value === "other") {
+      return { ssid: radio ? form.ssid.value : "", open: false, other: Boolean(radio) };
+    }
+    return { ssid: radio.dataset.ssid, open: radio.dataset.open === "true", other: false };
+  }
+
+  function updateNetworkFields(form) {
+    const selected = selectedNetwork(form);
+    form.ssidRow.hidden = !selected.other;
+    form.passwordRow.hidden = selected.open;
+  }
+
+  function renderNetworks(form, networks) {
+    const strongest = new Map();
+    networks.forEach(function (network) {
+      const known = strongest.get(network.ssid);
+      if (network.ssid && (!known || network.rssi > known.rssi)) {
+        strongest.set(network.ssid, network);
+      }
+    });
+    const list = Array.from(strongest.values()).sort((a, b) => b.rssi - a.rssi);
+    form.list.textContent = "";
+    list.concat([null]).forEach(function (network) {
+      const label = document.createElement("label");
+      const radio = document.createElement("input");
+      const name = document.createElement("span");
+      radio.type = "radio";
+      radio.name = "network";
+      if (network) {
+        radio.value = "listed";
+        radio.dataset.ssid = network.ssid;
+        radio.dataset.open = String(Boolean(network.is_open));
+        name.textContent = network.ssid; // anyone in radio range chooses this text
+      } else {
+        radio.value = "other";
+        radio.checked = list.length === 0;
+        name.dataset.t = "otherNetwork";
+        name.textContent = text("otherNetwork");
+      }
+      label.append(radio, name);
+      if (network && network.is_open) {
+        const note = document.createElement("small");
+        note.dataset.t = "openNetwork";
+        note.textContent = text("openNetwork");
+        label.append(note);
+      }
+      form.list.append(label);
+    });
+    updateNetworkFields(form);
+  }
+
+  // Returns what to connect to, or { error } with the text to show.
+  function chosenNetwork(form) {
+    const network = selectedNetwork(form);
+    const password = network.open ? "" : form.password.value;
+    if (!network.ssid) {
+      return { error: "chooseNew" };
+    }
+    // An empty password is allowed for a typed name: that network may be open.
+    if ((password || !network.other) && !network.open && byteLength(password) < 8) {
+      return { error: "wifiPasswordShort" };
+    }
+    if (byteLength(network.ssid) > 32 || byteLength(password) > 64) {
+      return { error: "wifiPasswordLong" };
+    }
+    return { ssid: network.ssid, password: password };
+  }
+
+  async function scanNetworks() {
+    const accepted = await requestJson("/api/network/scan");
+    const result = await pollNetworkResult(extractRequestId(accepted), 25000, 500);
+    if (!result.ok || !Array.isArray(result.networks)) {
+      throw refusal(result.error, "scan_failed");
+    }
+    return result.networks;
+  }
+
+  async function connectNetwork(ssid, password, save) {
+    const accepted = await requestJson("/api/network/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ssid: ssid, password: password, save_credentials: save }),
+    });
+    return pollNetworkResult(extractRequestId(accepted), wifiConnectTimeoutMs, 700);
+  }
+
+  function renderNetwork() {
+    if (networkData) {
+      const mqtt = networkData.mqtt || {};
+      const mqttError = String(withDefault(mqtt.last_connect_error, "none"));
+      const wifi = text(networkData.connected ? "linkUp" : "linkDown");
+      const mqttState = text(!mqtt.enabled ? "turnedOff" : mqtt.connected ? "linkUp" : "linkDown");
+      const showError = mqtt.enabled && !mqtt.connected && mqttError !== "none";
+      setText(byId("network-connected"), wifi);
+      setText(byId("overview-wifi"), wifi);
+      setText(byId("mqtt-state"), mqttState + (showError ? ": " + codeText(mqttError) : ""));
+      setText(byId("overview-mqtt"), mqttState);
+      setText(byId("mqtt-broker"), String(mqtt.broker_endpoint || ""));
+      byId("mqtt-broker-row").hidden = !mqtt.enabled || !mqtt.broker_endpoint;
+    }
+    if (savedNetwork) {
+      setText(byId("network-saved"), savedNetwork.saved ? String(savedNetwork.ssid || "–") : text("notSaved"));
+    }
+  }
+
+  async function loadNetwork() {
+    networkData = await requestJson("/api/network", { method: "GET", timeoutMs: pollHttpTimeoutMs });
+    renderNetwork();
+    renderTechnical();
+  }
+
+  async function loadSavedNetwork() {
+    const accepted = await requestJson("/api/network/credentials/status", { method: "GET", timeoutMs: pollHttpTimeoutMs });
+    const result = await pollNetworkResult(extractRequestId(accepted), 2000, 100);
+    if (result.ok) {
+      savedNetwork = result;
+      renderNetwork();
+    }
+  }
+
+  async function checkNetwork() {
+    const button = byId("network-refresh");
+    button.disabled = true;
+    try {
+      await requestJson("/api/network/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      await loadNetwork();
+      await loadSavedNetwork();
+      toast("checked", false);
+    } catch (error) {
+      toast("loadFailed", true, { reason: reason(error) });
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function setHomeWifiBusy(busy) {
+    wifiBusy = busy;
+    byId("wifi-scan").disabled = busy;
+    byId("wifi-submit").disabled = busy;
+  }
+
+  async function searchHomeNetworks() {
+    const note = byId("wifi-note");
+    setHomeWifiBusy(true);
+    setNote(note, "searching", false);
+    try {
+      renderNetworks(homeWifi, await scanNetworks());
+      setNote(note, "chooseNew", false);
+    } catch (error) {
+      renderNetworks(homeWifi, []);
+      setNote(note, "searchFailed", true);
+    } finally {
+      byId("wifi-list").hidden = false;
+      byId("wifi-details").hidden = false;
+      setHomeWifiBusy(false);
+    }
+  }
+
+  async function submitHomeWifi(event) {
+    event.preventDefault();
+    if (wifiBusy) {
+      return;
+    }
+    const note = byId("wifi-note");
+    const network = chosenNetwork(homeWifi);
+    if (network.error) {
+      setNote(note, network.error, true);
+      return;
+    }
+    setHomeWifiBusy(true);
+    setNote(note, "connecting", false);
+    try {
+      const result = await connectNetwork(network.ssid, network.password, byId("wifi-save").checked);
+      if (!result.ok) {
+        throw refusal(result.error, "connect_failed");
+      }
+      homeWifi.password.value = "";
+      setNote(note, "connected", false, { ssid: network.ssid });
+      await loadNetwork().catch(logFailure);
+      await loadSavedNetwork().catch(logFailure);
+    } catch (error) {
+      if (error && error.code === "read_only") {
+        setNote(note, "err_read_only", true);
+      } else if (isConnectionError(error)) {
+        setNote(note, "networkLost", true, { ssid: network.ssid });
+      } else {
+        setNote(note, "connectFailed", true);
+      }
+    } finally {
+      setHomeWifiBusy(false);
+    }
+  }
+
+  // --- Settings -----------------------------------------------------------
+
+  let configData = null;
+  let configEdited = false; // do not overwrite what is being typed
+
+  function renderConfig() {
+    if (configData && !configEdited) {
+      byId("config-timeout").value = String(withDefault(configData.command_timeout_ms, ""));
+      byId("config-retries").value = String(withDefault(configData.max_command_retries, ""));
+    }
+    renderTechnical();
+  }
+
+  function renderTechnical() {
+    const status = configData ? configData.last_command_status : null;
+    const revision = (data) => String(withDefault(data && data.revision, "–"));
+    setText(byId("tech-command"), status === null ? "–" : text("command" + status) || String(status));
+    setText(byId("tech-reconnects"), String(withDefault(configData && configData.autoconnect_failures, "–")));
+    setText(byId("tech-revisions"), [devicesData, networkData, configData].map(revision).join(" / "));
+  }
+
+  async function loadConfig() {
+    configData = await requestJson("/api/config", { method: "GET", timeoutMs: pollHttpTimeoutMs });
+    renderConfig();
+  }
+
+  async function submitConfig(event) {
+    event.preventDefault();
+    const note = byId("config-note");
+    const timeout = Number(byId("config-timeout").value);
+    const retriesText = byId("config-retries").value;
+    const retries = Number(retriesText);
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 0xffffffff) {
+      setNote(note, "timeoutInvalid", true);
+      return;
+    }
+    if (!retriesText || !Number.isInteger(retries) || retries < 0 || retries > 5) {
+      setNote(note, "retriesInvalid", true);
+      return;
+    }
+    byId("config-submit").disabled = true;
+    try {
+      await requestJson("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command_timeout_ms: timeout, max_command_retries: retries }),
+      });
+      setNote(note, "saved", false);
+      // Not read back at once: the gateway applies the change a moment later.
+      configData = Object.assign({}, configData, { command_timeout_ms: timeout, max_command_retries: retries });
+      configEdited = false;
+      renderConfig();
+    } catch (error) {
+      setNote(note, "saveFailed", true, { reason: reason(error) });
+    } finally {
+      byId("config-submit").disabled = false;
+    }
+  }
+
+  // --- Updates ------------------------------------------------------------
+
+  let otaData = null;
+  let otaSubmitInFlight = false;
+  // An update whose end this page has not seen: { version, installed }.
+  let otaExpected = null;
+
+  const otaIsActive = () =>
+    Boolean(otaData) && ["queued", "downloading", "switch_pending", "reboot_pending"].includes(otaData.stage);
+
+  function otaStateText() {
+    const bytes = Number(withDefault(otaData.downloaded_bytes, 0));
+    switch (otaData.stage) {
+      case "queued":
+        return text("otaQueued");
+      case "downloading":
+        return otaData.image_size_known
+          ? text("otaDownloading", { percent: Number(withDefault(otaData.progress_percent, 0)) })
+          : text("otaDownloadingBytes", { size: Math.round(bytes / 1024) });
+      case "switch_pending":
+        return text("otaSwitching");
+      case "reboot_pending":
+        return text("otaRebooting");
+      case "failed":
+        return text("otaFailedState", { reason: codeText(String(withDefault(otaData.last_error, "failed"))) });
+      default:
+        return text("otaIdle");
+    }
+  }
+
+  function renderOta() {
+    const active = otaIsActive();
+    const file = byId("ota-manifest").files[0];
+    byId("ota-submit").disabled = otaSubmitInFlight || active;
+    setText(byId("ota-file"), file ? file.name : text("chooseFile"));
+    if (!otaData) {
+      return;
+    }
+    const current = String(otaData.current_version || "–");
+    const target = String(otaData.target_version || "");
+    const progress = byId("ota-progress");
+    setText(byId("ota-current"), current);
+    setText(byId("ota-target"), target);
+    byId("ota-target-row").hidden = !target || otaData.stage === "idle";
+    setText(byId("ota-stage"), otaStateText());
+    setText(byId("overview-firmware"), active ? otaStateText() : current);
+    progress.hidden = !active;
+    if (otaData.stage === "queued" || (otaData.stage === "downloading" && !otaData.image_size_known)) {
+      progress.removeAttribute("value"); // unknown so far
+    } else {
+      progress.value = otaData.stage === "downloading" ? Number(withDefault(otaData.progress_percent, 0)) : 100;
+    }
+  }
+
+  async function loadOta() {
+    otaData = await requestJson("/api/ota", { method: "GET", timeoutMs: pollHttpTimeoutMs });
+    renderOta();
+    settleOta();
+  }
+
+  // The gateway restarts right after an update and gives the result only
+  // once, so the answer can get lost. The installed version tells the rest.
+  function settleOta() {
+    if (!otaExpected || otaSubmitInFlight || otaIsActive()) {
+      return;
+    }
+    const note = byId("ota-note");
+    if (otaData.stage === "failed") {
+      setNote(note, "otaFailed", true, { reason: reason(otaData.last_error || "failed") });
+    } else if (otaExpected.version && otaData.current_version === otaExpected.version) {
+      setNote(note, "otaDone", false);
+    } else if (otaExpected.version && otaExpected.installed) {
+      setNote(note, "otaRolledBack", true); // the new version did not start properly
+    } else {
+      setNote(note, "otaUnknown", false);
+    }
+    otaExpected = null;
+  }
+
+  async function pollOtaResult(requestId) {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt <= otaPollTimeoutMs) {
+      try {
+        await loadOta();
+        const result = await requestJson("/api/ota/result?request_id=" + requestId + "&_ts=" + Date.now(), {
+          method: "GET",
+          timeoutMs: pollHttpTimeoutMs,
+        });
+        if (result.ready) {
+          return result;
+        }
+      } catch (error) {
+        if (!isConnectionError(error)) {
+          throw error;
+        }
+      }
+      await sleep(500);
+    }
+    throw new Error("operation_timeout");
+  }
+
+  async function submitOta(event) {
+    event.preventDefault();
+    const note = byId("ota-note");
+    const file = byId("ota-manifest").files[0];
+    if (otaSubmitInFlight) {
+      return;
+    }
+    if (!file) {
+      setNote(note, "otaChooseFile", true);
+      return;
+    }
+    otaSubmitInFlight = true;
+    otaExpected = null;
+    renderOta();
+    setNote(note, "otaKeepPower", false);
+    let started = null;
+    try {
+      let manifest = null;
+      try {
+        manifest = JSON.parse(await file.text());
+      } catch (_error) {
+        manifest = null; // not JSON: reported below
+      }
+      if (!manifest || typeof manifest.url !== "string") {
+        throw refusal("not_manifest");
+      }
+      const accepted = await requestJson("/api/ota", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: manifest.url,
+          target_version: manifest.version,
+          sha256: manifest.sha256,
+          project: manifest.project,
+          board: manifest.board,
+          chip_target: manifest.chip_target,
+          min_schema: manifest.min_schema,
+          allow_downgrade: manifest.allow_downgrade,
+          signature_algo: manifest.signature_algo,
+          signature_key_id: manifest.signature_key_id,
+          signature: manifest.signature,
+        }),
+      });
+      started = { version: String(manifest.version || ""), installed: false };
+      const result = await pollOtaResult(extractRequestId(accepted));
+      if (!result.ok) {
+        started = null; // the gateway itself says that it failed
+        throw refusal(result.error, "failed");
+      }
+      setNote(note, result.reboot_required ? "otaRestart" : "otaDone", false);
+      if (result.reboot_required) {
+        started.installed = true;
+        otaExpected = started;
+      }
+    } catch (error) {
+      if (started) {
+        otaExpected = started; // only the answer is lost, see settleOta()
+        return;
+      }
+      setNote(note, "otaFailed", true, { reason: reason(error) });
+    } finally {
+      otaSubmitInFlight = false;
+      renderOta();
+      loadOta().catch(logFailure);
+    }
+  }
+
+  // --- Pages --------------------------------------------------------------
+
+  const pages = {
+    devices: [],
+    network: [loadNetwork, loadSavedNetwork],
+    updates: [loadOta],
+    settings: [loadConfig],
+  };
+  let shownPage = "devices";
+  let pollTimer = null;
+  let pollCount = 0;
+
+  function showPage() {
+    const name = window.location.hash.slice(1);
+    const next = Object.keys(pages).includes(name) ? name : "devices";
+    const changed = shownPage !== next;
+    shownPage = next;
+    Object.keys(pages).forEach(function (page) {
+      const link = document.querySelector('.nav a[href="#' + page + '"]');
+      byId("page-" + page).hidden = page !== shownPage;
+      if (page === shownPage) {
+        link.setAttribute("aria-current", "page");
+      } else {
+        link.removeAttribute("aria-current");
+      }
+    });
+    if (!sessionActive || !changed) {
+      return;
+    }
+    window.scrollTo(0, 0);
+    byId(shownPage + "-title").focus(); // announces the new page
+    load(pages[shownPage]);
+  }
+
+  async function load(tasks) {
+    // Sequential, NOT Promise.allSettled over the whole list.
+    //
+    // Firing these in parallel makes the browser open a separate connection
+    // per request, and each one costs a full TLS handshake -- measured at
+    // ~0.4s on this device, performed one at a time by the single HTTPS
+    // server task. Five at once therefore spend seconds queueing before the
+    // last even starts, and the 4s per-request timeout cancelled most of
+    // them (visible in the browser as `network`, `status`, `config` and
+    // `ota` all cancelled at exactly 4.00s).
+    //
+    // Run in sequence and the browser reuses one kept-alive connection for
+    // all of them: one handshake instead of five. Measured end to end at
+    // roughly one second for the whole set, against several seconds and
+    // partial failure when parallel.
+    let failure = null;
+    for (const task of tasks) {
+      try {
+        await task();
+      } catch (error) {
+        logFailure(error);
+        failure = failure || error;
+      }
+    }
+    if (failure && sessionActive) {
+      toast("loadFailed", true, { reason: reason(failure) });
+    }
+  }
+
+  function startPolling() {
+    if (pollTimer !== null) {
+      return;
+    }
+    pollTimer = window.setInterval(function () {
+      if (devicesLoadInFlight && Date.now() - devicesLoadInFlightSince > defaultHttpTimeoutMs + 2000) {
+        log("device polling watchdog: reset stale in-flight flag");
+        devicesLoadInFlight = false;
+      }
+      if (wifiBusy || !sessionActive) {
+        return;
+      }
+      pollCount += 1;
+      loadDevices()
+        .then(function () {
+          if (otaIsActive() && !otaSubmitInFlight) {
+            return loadOta(); // started before this page was opened
+          }
+          return pollCount % 10 === 0 ? loadNetwork() : undefined;
+        })
+        .catch(logFailure);
+    }, 3000);
+  }
+
+  function renderAddressWarning() {
+    const other = atOtherAddress();
+    [["address-warning", "address-link"], ["app-address-warning", "app-address-link"]].forEach(function (ids) {
+      byId(ids[0]).hidden = !other;
+      byId(ids[1]).textContent = gatewayOrigin;
+      byId(ids[1]).setAttribute("href", gatewayOrigin);
+    });
+  }
+
+  // Everything on screen in the chosen language.
+  function renderTexts() {
+    document.documentElement.lang = language;
     document.querySelectorAll("[data-t]").forEach(function (element) {
       element.textContent = text(element.dataset.t);
+    });
+    document.querySelectorAll("[data-t-label]").forEach(function (element) {
+      element.setAttribute("aria-label", text(element.dataset.tLabel));
     });
     document.querySelectorAll("[data-lang]").forEach(function (button) {
       button.setAttribute("aria-pressed", String(button.dataset.lang === language));
     });
+    notes.forEach(function (note, element) {
+      element.textContent = text(note.key, note.values);
+    });
+    renderGateTexts();
+    renderDevices();
+    renderNetwork();
+    renderConfig();
+    renderOta();
+  }
+
+  bind(joinUi.open, "click", openJoinDialog);
+  bind(joinUi.form, "submit", submitJoin);
+  bind(deviceUi.on, "click", () => setPower(shownInDialog(), true));
+  bind(deviceUi.off, "click", () => setPower(shownInDialog(), false));
+  bind(deviceUi.remove, "click", function () {
+    const device = shownInDialog();
+    deviceUi.removeForce.checked = !device.online || device.stale; // it will hardly answer
+    showRemoveForm(true);
+    deviceUi.title.focus();
+  });
+  bind(byId("remove-cancel"), "click", function () {
+    showRemoveForm(false);
+    deviceUi.title.focus();
+  });
+  bind(deviceUi.removeForm, "submit", removeDevice);
+  document.querySelectorAll("dialog").forEach(function (dialog) {
+    dialog.addEventListener("close", function () {
+      document.body.append(toastElement);
+      if (dialog === deviceUi.dialog) {
+        shownDevice = null;
+      }
+    });
+    dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
+  });
+  bind(byId("network-refresh"), "click", checkNetwork);
+  bind(byId("wifi-scan"), "click", searchHomeNetworks);
+  bind(homeWifi.list, "change", () => updateNetworkFields(homeWifi));
+  bind(byId("wifi-form"), "submit", submitHomeWifi);
+  bind(byId("config-form"), "submit", submitConfig);
+  bind(byId("config-form"), "input", function () {
+    configEdited = true;
+    setNote(byId("config-note"), "", false);
+  });
+  bind(byId("ota-form"), "submit", submitOta);
+  bind(byId("ota-manifest"), "change", renderOta);
+
+  // --- Sign-in ------------------------------------------------------------
+
+  const loginForm = byId("login-form");
+  const loginPassword = byId("login-password");
+  const loginSubmit = byId("login-submit");
+  const appRoot = byId("app-root");
+  const logoutButtons = document.querySelectorAll("[data-logout]");
+  const gate = {
+    root: byId("login-gate"),
+    title: byId("gate-title"),
+    message: byId("login-message"),
+    addressWarning: byId("address-warning"),
+    addressLink: byId("address-link"),
+    // One of these is shown at a time.
+    views: {
+      signIn: loginForm,
+      setup: byId("setup-form"),
+      press: byId("setup-press"),
+      expired: byId("setup-expired"),
+      wifi: byId("setup-wifi"),
+      done: byId("setup-done"),
+    },
+  };
+  const setup = {
+    codeOk: byId("setup-code-ok"),
+    codeRow: byId("setup-code-row"),
+    code: byId("setup-code"),
+    password: byId("setup-password"),
+    repeat: byId("setup-repeat"),
+    networks: byId("setup-networks"),
+    rescan: byId("setup-rescan"),
+    wifiSubmit: byId("setup-wifi-submit"),
+    wifiSkip: byId("setup-wifi-skip"),
+    openLink: byId("setup-open"),
+    doneBack: byId("setup-done-back"),
+  };
+  const setupNetwork = wifiForm("setup", setup.networks);
+  const setupPressMs = 120000;
+  const setupPressPollMs = 1500;
+
+  let gateState = { view: "signIn", message: "", values: {}, isError: false };
+
+  function renderGateTexts() {
     gate.title.textContent = text(gateState.view + "Title");
     gate.message.textContent = text(gateState.message, gateState.values);
     gate.message.classList.toggle("error", gateState.isError);
@@ -1439,8 +1780,9 @@
       setup.codeOk.hidden = !fromLabel;
       setup.codeRow.hidden = fromLabel;
     }
-    gate.addressWarning.hidden = view === "done" || !atOtherAddress();
-    gate.addressLink.textContent = gatewayOrigin;
+    document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
+    renderAddressWarning();
+    gate.addressWarning.hidden = gate.addressWarning.hidden || view === "done";
     gate.addressLink.setAttribute("href", gatewayOrigin + (setupCode ? "/#setup=" + setupCode : ""));
     showMessage(key, isError, values);
     if (view === "signIn") {
@@ -1482,16 +1824,11 @@
     sessionActive = true;
     gate.root.hidden = true;
     appRoot.hidden = false;
-    renderGateTexts();
-    logoutBtn.hidden = !csrfToken; // development profile: no sessions
-    if (appStarted) {
-      refreshAll();
-      return;
-    }
-    appStarted = true;
-    log("session established");
-    ensureDeviceListPolling();
-    refreshAll();
+    renderAddressWarning();
+    logoutButtons.forEach((button) => (button.hidden = !csrfToken)); // development profile: no sessions
+    showPage();
+    startPolling();
+    load([loadDevices, loadNetwork, loadSavedNetwork, loadConfig, loadOta]);
   }
 
   async function needsNetwork() {
@@ -1613,8 +1950,6 @@
 
   // --- First-time setup ---------------------------------------------------
 
-  const byteLength = (value) => new TextEncoder().encode(value).length;
-
   function clearSetupSecrets() {
     setupCode = "";
     [setup.code, setup.password, setup.repeat].forEach(function (input) {
@@ -1722,57 +2057,6 @@
     await bootstrapSession("setup");
   }
 
-  function selectedNetwork() {
-    const radio = setup.networks.querySelector("input:checked");
-    if (!radio || radio.value === "other") {
-      return { ssid: radio ? setup.ssid.value : "", open: false, other: Boolean(radio) };
-    }
-    return { ssid: radio.dataset.ssid, open: radio.dataset.open === "true", other: false };
-  }
-
-  function updateNetworkFields() {
-    const selected = selectedNetwork();
-    setup.ssidRow.hidden = !selected.other;
-    setup.wifiPasswordRow.hidden = selected.open;
-  }
-
-  function renderNetworks(networks) {
-    const strongest = new Map();
-    networks.forEach(function (network) {
-      const known = strongest.get(network.ssid);
-      if (network.ssid && (!known || network.rssi > known.rssi)) {
-        strongest.set(network.ssid, network);
-      }
-    });
-    const list = Array.from(strongest.values()).sort((a, b) => b.rssi - a.rssi);
-    setup.networks.textContent = "";
-    list.concat([null]).forEach(function (network) {
-      const label = document.createElement("label");
-      const radio = document.createElement("input");
-      const name = document.createElement("span");
-      radio.type = "radio";
-      radio.name = "setup-network";
-      if (network) {
-        radio.value = "listed";
-        radio.dataset.ssid = network.ssid;
-        radio.dataset.open = String(Boolean(network.is_open));
-        name.textContent = network.ssid;
-      } else {
-        radio.value = "other";
-        radio.checked = list.length === 0;
-        name.dataset.t = "otherNetwork";
-      }
-      label.append(radio, name);
-      if (network && network.is_open) {
-        const note = document.createElement("small");
-        note.dataset.t = "openNetwork";
-        label.append(note);
-      }
-      setup.networks.append(label);
-    });
-    updateNetworkFields();
-  }
-
   function setWifiBusy(busy) {
     [setup.rescan, setup.wifiSubmit].forEach(function (button) {
       button.disabled = busy;
@@ -1782,20 +2066,15 @@
   async function searchNetworks() {
     setWifiBusy(true);
     setup.networks.textContent = "";
-    updateNetworkFields();
+    updateNetworkFields(setupNetwork);
     showMessage("searching", false);
     try {
-      const accepted = await requestJson("/api/network/scan");
-      const result = await pollNetworkResult(extractRequestId(accepted), 25000, 500);
-      if (!result.ok || !Array.isArray(result.networks)) {
-        throw new Error("scan_failed");
-      }
-      renderNetworks(result.networks);
+      renderNetworks(setupNetwork, await scanNetworks());
       showMessage("chooseHomeNetwork", false);
     } catch (error) {
       log("setup scan failed", error && error.message);
       if (sessionActive) {
-        renderNetworks([]);
+        renderNetworks(setupNetwork, []);
         showMessage("searchFailed", true);
       }
     } finally {
@@ -1813,34 +2092,18 @@
 
   async function submitSetupWifi(event) {
     event.preventDefault();
-    const network = selectedNetwork();
-    const password = network.open ? "" : setup.wifiPassword.value;
-    const body = JSON.stringify({ ssid: network.ssid, password: password, save_credentials: true });
-    if (!network.ssid) {
-      showMessage("chooseHomeNetwork", true);
-      return;
-    }
-    // An empty password is allowed for a typed name: that network may be open.
-    if ((password || !network.other) && !network.open && byteLength(password) < 8) {
-      showMessage("wifiPasswordShort", true);
-      return;
-    }
-    if (byteLength(network.ssid) > 32 || byteLength(password) > 64) {
-      showMessage("wifiPasswordLong", true);
+    const network = chosenNetwork(setupNetwork);
+    if (network.error) {
+      showMessage(network.error, true);
       return;
     }
     setWifiBusy(true);
     setup.wifiSkip.disabled = true;
     showMessage("connecting", false);
     try {
-      const accepted = await requestJson("/api/network/connect", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: body,
-      });
-      const result = await pollNetworkResult(extractRequestId(accepted), wifiConnectTimeoutMs, 700);
+      const result = await connectNetwork(network.ssid, network.password, true);
       if (result.ok) {
-        setup.wifiPassword.value = "";
+        setupNetwork.password.value = "";
         showWifiDone(network.ssid, false);
       } else {
         showMessage("connectFailed", true);
@@ -1878,11 +2141,14 @@
       } catch (_error) {
         // storage is blocked: the choice lasts until the page closes
       }
-      renderGateTexts();
+      renderTexts();
     });
   });
   window.addEventListener("hashchange", function () {
     const code = takeCodeFromAddress();
+    if (!code) {
+      showPage();
+    }
     const waiting = ["setup", "expired"].includes(gateState.view) && !gate.root.hidden;
     if (code && waiting) {
       setupCode = code;
@@ -1891,7 +2157,8 @@
   });
   bind(gate.views.setup, "submit", submitSetup);
   bindShowPassword(byId("setup-show"), [setup.password, setup.repeat]);
-  bindShowPassword(byId("setup-wifi-show"), [setup.wifiPassword]);
+  bindShowPassword(byId("wifi-show"), [homeWifi.password]);
+  bindShowPassword(byId("setup-wifi-show"), [setupNetwork.password]);
   bind(byId("setup-cancel"), "click", function () {
     setupAttempt += 1;
     showGate("setup", "setupIntro", false);
@@ -1899,7 +2166,7 @@
   bind(byId("setup-recheck"), "click", function () {
     bootstrapSession();
   });
-  bind(setup.networks, "change", updateNetworkFields);
+  bind(setup.networks, "change", () => updateNetworkFields(setupNetwork));
   bind(setup.rescan, "click", searchNetworks);
   bind(gate.views.wifi, "submit", submitSetupWifi);
   bind(setup.wifiSkip, "click", startApp);
@@ -1908,19 +2175,20 @@
     searchNetworks();
   });
 
-  bind(logoutBtn, "click", async function () {
-    logoutBtn.disabled = true;
+  async function signOut() {
+    logoutButtons.forEach((button) => (button.disabled = true));
     try {
       await requestJson("/api/v1/auth/logout", { method: "POST" });
     } catch (error) {
       if (!error || error.status !== 401) {
-        logoutBtn.disabled = false;
-        setStatus("Sign-out failed: " + String(error && error.message ? error.message : error), "error");
+        logoutButtons.forEach((button) => (button.disabled = false));
+        toast("signOutFailed", true, { reason: reason(error) });
         return;
       }
     }
     window.location.reload(); // drops everything this page has loaded
-  });
+  }
+  logoutButtons.forEach((button) => bind(button, "click", signOut));
 
   bind(loginForm, "submit", async function (event) {
     event.preventDefault();
@@ -1937,7 +2205,6 @@
       await bootstrapSession("signIn");
     } catch (error) {
       const status = error && error.status;
-      const reason = error && error.message ? error.message : "unknown";
       if (status === 429) {
         const seconds = error.retryAfter || 60;
         showLogin("tooManyAttempts", true, { seconds: seconds });
@@ -1947,10 +2214,10 @@
         }
       } else if (status === 401) {
         showLogin("wrongPassword", true);
-      } else if (reason === "no_capacity") {
+      } else if (error && error.message === "no_capacity") {
         showLogin("tooManySessions", true);
       } else {
-        showLogin("signInFailed", true, { reason: reason });
+        showLogin("signInFailed", true, { reason: reason(error) });
         if (isConnectionError(error)) {
           bootstrapSession(); // notices when the gateway is back
         }
@@ -1960,7 +2227,8 @@
     }
   });
 
+  renderTexts();
+  showPage();
   log("ui initialized");
-  setDebug("ui initialized");
   bootstrapSession();
 })();
