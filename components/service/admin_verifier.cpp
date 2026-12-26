@@ -301,6 +301,8 @@ bool create_admin_verifier(const char* password, AdminVerifierRecord* out) noexc
 
     record.iterations = calibrate_pbkdf2_iterations(
         kAdminVerifierCalibrationTargetMinMs, kAdminVerifierCalibrationTargetMaxMs);
+    // Can fail on the board; only the host implementation always succeeds.
+    // cppcheck-suppress knownConditionTrueFalse
     if (!derive_hash(password, record.salt, record.iterations, record.hash)) {
         return false;
     }
@@ -322,6 +324,8 @@ bool verify_admin_password(const char* password, const AdminVerifierRecord& reco
     }
 
     uint8_t candidate_hash[kAdminVerifierHashBytes]{};
+    // Can fail on the board; only the host implementation always succeeds.
+    // cppcheck-suppress knownConditionTrueFalse
     if (!derive_hash(password, record.salt, record.iterations, candidate_hash)) {
         return false;
     }
