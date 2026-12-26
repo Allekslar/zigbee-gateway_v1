@@ -166,13 +166,21 @@ The OTA firmware binary must be served over HTTPS with support for HTTP Range re
 **Do not use Python's `SimpleHTTPRequestHandler`** — it does not support Range requests,
 which causes `MBEDTLS_ERR_SSL_BAD_INPUT_DATA` failures at the `get_img_desc` stage.
 
-Generate server certificate (one-time, or when server IP changes):
+Generate the server key and certificate (one-time, or when the server IP changes). They must be
+signed by the CA whose certificate is embedded in the firmware. `OTA_KEYS` is the folder with the
+private keys, outside the repository (see [OTA_RELEASE.md](../../docs/releases/OTA_RELEASE.md)):
 
 ```bash
+OTA_KEYS="$HOME/zigbee-gateway-ota-keys"
+mkdir -p certs
+cp "$OTA_KEYS/ota_ca_cert.pem" certs/ca-cert.pem
+(umask 077; openssl ecparam -name prime256v1 -genkey -noout -out certs/server-key.pem)
+openssl req -new -key certs/server-key.pem -subj "/CN=zigbee-gateway-ota-server" -out certs/server.csr
 openssl x509 -req -in certs/server.csr \
-  -CA certs/ca-cert.pem -CAkey certs/ca-key.pem -CAcreateserial \
-  -out certs/server-cert.pem -days 365 \
-  -extfile <(printf "subjectAltName=IP:<WINDOWS_LAN_IP>,IP:<WSL2_IP>,IP:127.0.0.1\nbasicConstraints=CA:FALSE")
+  -CA "$OTA_KEYS/ota_ca_cert.pem" -CAkey "$OTA_KEYS/ota_ca_key.pem" \
+  -set_serial "0x$(openssl rand -hex 16)" \
+  -out certs/server-cert.pem -days 825 -sha256 \
+  -extfile <(printf "subjectAltName=IP:<WINDOWS_LAN_IP>,IP:<WSL2_IP>,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth")
 ```
 
 Start nginx:
@@ -225,7 +233,7 @@ python3 scripts/generate_ota_manifest.py \
   --board zigbee-gateway-esp32c6 \
   --chip-target esp32c6 \
   --min-schema 3 \
-  --signing-key test/fixtures/ota_manifest_test_private.pem \
+  --signing-key "$OTA_KEYS/ota_release_v1_key.pem" \
   --signature-key-id ota-release-v1 \
   --output dist/ota/staging/ota-hil-b/ota-manifest.json
 ```

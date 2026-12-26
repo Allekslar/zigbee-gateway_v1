@@ -480,7 +480,7 @@ Implementation notes:
 - `sha256` and a valid signature are mandatory. A request without them is rejected before any download. Only lab builds with `CONFIG_ZGW_OTA_ALLOW_HTTP_URLS_FOR_TESTING=y` accept a bare URL.
 - After the download the image is read back from flash and compared with `sha256`; on a mismatch the update is aborted and the boot slot stays unchanged (`verify_failed`).
 - The Web UI takes the `ota-manifest.json` file written by `scripts/generate_ota_manifest.py`.
-- The two embedded public keys belong to the development keys in `test/fixtures`, which are public. Until they are replaced, a signature proves nothing about who made the image. **Replace them before the first release.**
+- The embedded public keys belong to the project's own release keys; the private halves are kept outside the repository. `scripts/check_ota_trust_config.sh` fails if a public test key from `test/fixtures` is embedded. Key handling is described in `docs/releases/OTA_RELEASE.md`.
 - An update closes the setup access point first, because the download needs its memory. The access point stays open while a client is joined to it or the gateway is offline; with a client joined, the download can run out of memory and fail (`download_failed`), so start updates from the normal network.
 
 #### Task 3. Release Packaging And Publish Flow
@@ -520,7 +520,7 @@ python3 ./scripts/package_ota_release.py \
   --output-dir dist/ota \
   --artifact-base-url https://staging.example.com/ota \
   --channel staging \
-  --signing-key test/fixtures/ota_manifest_test_private.pem
+  --signing-key "$OTA_KEYS/ota_release_v1_key.pem"
 ```
 
 #### Task 4. End-to-End Staging OTA Validation
