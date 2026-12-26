@@ -133,7 +133,48 @@ int main() {
     httpd_req_t req;
     req.user_ctx = &route_ctx;
 
-    
+    {
+        char escaped[web_ui::kEscapedSsidBytes]{};
+        assert(web_ui::escape_json_string("\xD0\x94\xD1\x96\xD0\xBC \"1\"", escaped, sizeof(escaped)));
+        assert(std::strcmp(escaped, "\xD0\x94\xD1\x96\xD0\xBC \\\"1\\\"") == 0);
+        const std::string worst(32U, '\x01');
+        assert(web_ui::escape_json_string(worst.c_str(), escaped, sizeof(escaped)));
+
+        // One neighbour with such a name must not fail the whole list.
+        service::NetworkResult scan{};
+        scan.request_id = 1U;
+        scan.operation = service::NetworkOperationType::kScan;
+        scan.status = service::NetworkOperationStatus::kOk;
+        scan.scan_count = 1U;
+        std::memcpy(scan.scan_records[0].ssid, worst.c_str(), worst.size() + 1U);
+        g_chunks.clear();
+        assert(web_ui::send_network_result(&req, scan) == ESP_OK);
+        assert(g_chunks.size() == 3U);
+
+        service::NetworkResult connect{};
+        connect.request_id = 2U;
+        connect.operation = service::NetworkOperationType::kConnect;
+        connect.status = service::NetworkOperationStatus::kOk;
+        std::memcpy(connect.ssid, worst.c_str(), worst.size() + 1U);
+        assert(web_ui::send_network_result(&req, connect) == ESP_OK);
+        connect.operation = service::NetworkOperationType::kCredentialsStatus;
+        connect.saved = true;
+        assert(web_ui::send_network_result(&req, connect) == ESP_OK);
+        g_chunks.clear();
+    }
+
+    {
+        // A password that does not fit is refused, not cut or dropped.
+        g_request_body = "{\"ssid\":\"net\",\"password\":\"" + std::string(65U, 'x') + "\"}";
+        req.content_len = static_cast<int>(g_request_body.size());
+        g_last_status.clear();
+        assert(web_ui::network_connect_post_handler(&req) == ESP_OK);
+        assert(g_last_status == "400 Bad Request");
+        assert(g_last_response.find("invalid_password") != std::string::npos);
+        g_request_body.clear();
+        g_last_status.clear();
+    }
+
     g_last_response.clear();
     esp_err_t err = web_ui::network_scan_get_handler(&req);
     assert(err == ESP_OK);

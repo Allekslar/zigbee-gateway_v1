@@ -18,6 +18,33 @@ run in, what each failure token means operationally, and the
 preconditions that must already be in storage before the route can
 succeed at all.
 
+Owners use the first-time setup page of the web UI (Section 0). The rest of
+this document is for people who call the route by hand or debug it.
+
+## 0. The first-time setup page
+
+1. The owner joins the setup access point with the first QR code on the label and
+   opens the page with the second one. That link carries the device code (the PoP)
+   after `#setup=`. The page removes it from the address bar at once and forgets it
+   once the password exists; the browser's list of visited pages may still keep the
+   link. Without the link, the owner types the code from the label.
+2. While there is no administrator, `401` answers carry `X-Setup: open`, or
+   `X-Setup: expired` once the 10-minute window has closed. The page then shows the
+   setup form, or asks to restart the gateway. The header tells anyone on the
+   network that there is no administrator yet; the login route already did.
+3. The page sends the request before it asks for the button, and repeats it every
+   1.5 seconds for up to two minutes while the answer is `403
+   physical_presence_required`. The press is therefore never spent on a wrong code.
+4. It signs in with the new password. If the gateway is not on a network yet, it
+   offers the networks it finds and connects to the chosen one. This works only at
+   the gateway's `.local` address, because commands are refused elsewhere; opened by
+   IP address, the page can create the password and then points to that address.
+
+The page asks for at least 8 characters; the route itself accepts any non-empty
+password. When the gateway joins the home network, its access point moves to the
+router's channel, and the phone may drop off before it gets the answer. The page
+says so instead of reporting an error.
+
 ## 1. The gate chain
 
 Every gate runs in this exact order. The order matters operationally,

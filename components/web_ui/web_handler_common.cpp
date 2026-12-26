@@ -50,6 +50,72 @@ bool locate_json_value(const char* body, const char* key, const char** value_out
     return true;
 }
 
+// Decodes the escape at **cursor (a backslash) to UTF-8 and moves past it.
+// Rejects \u0000, which would cut the C string short, and surrogates:
+// browsers send characters outside the BMP unescaped.
+bool decode_json_escape(const char** cursor, char out[3], std::size_t* out_len) noexcept {
+    const char kind = (*cursor)[1];
+    if (kind == '\0') {
+        return false;
+    }
+    *cursor += 2;
+    *out_len = 1;
+    switch (kind) {
+        case '"':
+        case '\\':
+        case '/':
+            out[0] = kind;
+            return true;
+        case 'b':
+            out[0] = '\b';
+            return true;
+        case 'f':
+            out[0] = '\f';
+            return true;
+        case 'n':
+            out[0] = '\n';
+            return true;
+        case 'r':
+            out[0] = '\r';
+            return true;
+        case 't':
+            out[0] = '\t';
+            return true;
+        case 'u':
+            break;
+        default:
+            return false;
+    }
+
+    uint32_t code = 0;
+    for (int i = 0; i < 4; ++i, ++*cursor) {
+        const unsigned char digit = static_cast<unsigned char>(**cursor);
+        if (std::isxdigit(digit) == 0) {
+            return false;
+        }
+        code = code * 16U +
+               static_cast<uint32_t>(std::isdigit(digit) != 0 ? digit - '0' : std::tolower(digit) - 'a' + 10);
+    }
+    if (code == 0U || (code >= 0xD800U && code <= 0xDFFFU)) {
+        return false;
+    }
+    if (code < 0x80U) {
+        out[0] = static_cast<char>(code);
+        return true;
+    }
+    if (code < 0x800U) {
+        out[0] = static_cast<char>(0xC0U | (code >> 6U));
+        out[1] = static_cast<char>(0x80U | (code & 0x3FU));
+        *out_len = 2;
+        return true;
+    }
+    out[0] = static_cast<char>(0xE0U | (code >> 12U));
+    out[1] = static_cast<char>(0x80U | ((code >> 6U) & 0x3FU));
+    out[2] = static_cast<char>(0x80U | (code & 0x3FU));
+    *out_len = 3;
+    return true;
+}
+
 }  // namespace
 
 bool read_request_body(httpd_req_t* req, char* body, std::size_t body_capacity) noexcept {
@@ -127,6 +193,11 @@ bool find_json_bool_field(const char* body, const char* key, bool* out) noexcept
     return false;
 }
 
+bool has_json_field(const char* body, const char* key) noexcept {
+    const char* value = nullptr;
+    return locate_json_value(body, key, &value);
+}
+
 bool find_json_string_field(const char* body, const char* key, char* out, std::size_t out_capacity) noexcept {
     if (out == nullptr || out_capacity == 0) {
         return false;
@@ -142,18 +213,24 @@ bool find_json_string_field(const char* body, const char* key, char* out, std::s
     }
     ++value;
 
-    const char* end_quote = std::strchr(value, '"');
-    if (end_quote == nullptr) {
-        return false;
+    std::size_t length = 0;
+    while (*value != '"') {
+        char decoded[3]{};
+        std::size_t decoded_len = 1;
+        bool valid = *value != '\0';
+        if (valid && *value != '\\') {
+            decoded[0] = *value++;
+        } else if (valid) {
+            valid = decode_json_escape(&value, decoded, &decoded_len);
+        }
+        if (!valid || length + decoded_len >= out_capacity) {
+            out[0] = '\0';  // callers that ignore the result must not see a part of the value
+            return false;
+        }
+        std::memcpy(out + length, decoded, decoded_len);
+        length += decoded_len;
     }
-
-    const std::size_t value_len = static_cast<std::size_t>(end_quote - value);
-    if (value_len + 1 > out_capacity) {
-        return false;
-    }
-
-    std::memcpy(out, value, value_len);
-    out[value_len] = '\0';
+    out[length] = '\0';
     return true;
 }
 

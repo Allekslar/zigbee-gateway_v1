@@ -90,6 +90,8 @@ constexpr std::size_t kMaxRequestBodyBytes = 256;
 bool read_request_body(httpd_req_t* req, char* body, std::size_t body_capacity) noexcept;
 bool find_json_u32_field(const char* body, const char* key, uint32_t* out) noexcept;
 bool find_json_bool_field(const char* body, const char* key, bool* out) noexcept;
+bool has_json_field(const char* body, const char* key) noexcept;
+// Decodes escapes. A value that is malformed or too long leaves `out` empty.
 bool find_json_string_field(const char* body, const char* key, char* out, std::size_t out_capacity) noexcept;
 uint32_t allocate_correlation_id(WebRouteContext* context) noexcept;
 esp_err_t send_json_error(httpd_req_t* req, const char* status, const char* message) noexcept;

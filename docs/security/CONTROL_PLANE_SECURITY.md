@@ -2044,7 +2044,7 @@ python3 scripts/make_device_label.py \
 
 The first QR code joins a phone to the access point. The second opens the gateway's
 page with the device code after `#setup=`, a part of the address that the browser does
-not send. The first-time setup page that reads it is tracked in issue #73.
+not send. The first-time setup page reads it there (`ADMIN_ENROLLMENT.md`, Section 0).
 
 What this means for security:
 

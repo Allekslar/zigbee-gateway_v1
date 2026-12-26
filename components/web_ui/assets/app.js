@@ -148,13 +148,15 @@
         throw error;
       }
       if (error && error.status === 401 && sessionActive) {
-        showLogin("Your session has ended. Sign in again.", false);
+        showLogin("sessionEnded", false);
       }
       if (error && error.message === "csrf_or_origin_invalid") {
         const session = await sendJson("/api/v1/auth/session");
         const token = String(withDefault(session && session.csrf_token, ""));
         if (token === sentToken) {
-          throw new Error("this address is read-only, open " + (gatewayOrigin || "the gateway by its .local name"));
+          const refused = new Error("this address is read-only, open " + (gatewayOrigin || "the gateway by its .local name"));
+          refused.code = "read_only";
+          throw refused;
         }
         csrfToken = token;
         return await sendJson(url, options);
@@ -230,6 +232,7 @@
       error.status = response.status;
       error.retryAfter = Number(response.headers.get("Retry-After")) || 0;
       error.payload = payload;
+      error.setup = response.headers.get("X-Setup") || "";
       throw error;
     }
 
@@ -378,6 +381,12 @@
     renderDevices(lastDevicesPayload);
   }
 
+  // The gateway did not answer. Browsers word this differently, so the text of
+  // the error says nothing.
+  function isConnectionError(error) {
+    return Boolean(error) && !error.status && error.code !== "read_only";
+  }
+
   async function pollNetworkResult(requestId, timeoutMs, pollIntervalMs, onPending) {
     const startedAt = Date.now();
     const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5000;
@@ -391,12 +400,7 @@
           { method: "GET", timeoutMs: pollHttpTimeoutMs }
         );
       } catch (error) {
-        const transient =
-          error &&
-          (error.code === "timeout" ||
-            error.message === "request_timeout" ||
-            error.message === "Failed to fetch");
-        if (transient) {
+        if (isConnectionError(error)) {
           await sleep(interval);
           continue;
         }
@@ -432,12 +436,7 @@
           { method: "GET", timeoutMs: pollHttpTimeoutMs }
         );
       } catch (error) {
-        const transient =
-          error &&
-          (error.code === "timeout" ||
-            error.message === "request_timeout" ||
-            error.message === "Failed to fetch");
-        if (transient) {
+        if (isConnectionError(error)) {
           await sleep(interval);
           continue;
         }
@@ -1236,51 +1235,255 @@
     submitDevicePower(shortAddr, nextPower);
   });
 
-  const loginGate = byId("login-gate");
   const loginForm = byId("login-form");
   const loginPassword = byId("login-password");
   const loginSubmit = byId("login-submit");
-  const loginMessage = byId("login-message");
-  const addressWarning = byId("address-warning");
-  const addressLink = byId("address-link");
   const appRoot = byId("app-root");
   const logoutBtn = byId("logout-btn");
+  const gate = {
+    root: byId("login-gate"),
+    title: byId("gate-title"),
+    message: byId("login-message"),
+    addressWarning: byId("address-warning"),
+    addressLink: byId("address-link"),
+    // One of these is shown at a time.
+    views: {
+      signIn: loginForm,
+      setup: byId("setup-form"),
+      press: byId("setup-press"),
+      expired: byId("setup-expired"),
+      wifi: byId("setup-wifi"),
+      done: byId("setup-done"),
+    },
+  };
+  const setup = {
+    codeOk: byId("setup-code-ok"),
+    codeRow: byId("setup-code-row"),
+    code: byId("setup-code"),
+    password: byId("setup-password"),
+    repeat: byId("setup-repeat"),
+    networks: byId("setup-networks"),
+    rescan: byId("setup-rescan"),
+    ssidRow: byId("setup-ssid-row"),
+    ssid: byId("setup-ssid"),
+    wifiPasswordRow: byId("setup-wifi-password-row"),
+    wifiPassword: byId("setup-wifi-password"),
+    wifiSubmit: byId("setup-wifi-submit"),
+    wifiSkip: byId("setup-wifi-skip"),
+    openLink: byId("setup-open"),
+    doneBack: byId("setup-done-back"),
+  };
+  const setupPressMs = 120000;
+  const setupPressPollMs = 1500;
+  const wifiConnectTimeoutMs = 40000;
   let appStarted = false;
 
-  function showLogin(message, isError) {
-    sessionActive = false;
-    csrfToken = "";
-    if (loginMessage) {
-      loginMessage.textContent = message;
-      loginMessage.classList.toggle("error", Boolean(isError));
+  // [Ukrainian, English]. {name} is replaced by a value.
+  const TEXTS = {
+    signInTitle: ["Вхід", "Sign in"],
+    setupTitle: ["Створіть пароль адміністратора", "Create the administrator password"],
+    pressTitle: ["Натисніть кнопку BOOT на платі", "Press the BOOT button on the board"],
+    expiredTitle: ["Час налаштування минув", "Setup time is over"],
+    wifiTitle: ["Підключіть шлюз до Wi-Fi", "Connect the gateway to Wi-Fi"],
+    doneTitle: ["Залишився останній крок", "One last step"],
+
+    addressWarning: [
+      "За цією адресою можна лише переглядати дані. Щоб налаштовувати шлюз, керувати пристроями або вийти, відкрийте",
+      "At this address you can only view data. To change settings, control devices or sign out, open",
+    ],
+    adminPassword: ["Пароль адміністратора", "Administrator password"],
+    signIn: ["Увійти", "Sign in"],
+    deviceCode: ["Код пристрою", "Device code"],
+    deviceCodeHint: [
+      "Відскануйте другий QR-код на наклейці або введіть код із неї. Пробіли не важливі.",
+      "Scan the second QR code on the label or type the code printed on it. Spaces do not matter.",
+    ],
+    codeFromLabel: ["Код пристрою прочитано з наклейки", "Device code read from the label"],
+    newPassword: ["Новий пароль", "New password"],
+    newPasswordHint: ["Щонайменше 8 символів", "At least 8 characters"],
+    repeatPassword: ["Повторіть пароль", "Repeat the password"],
+    showPassword: ["Показати пароль", "Show the password"],
+    createPassword: ["Створити пароль", "Create the password"],
+    back: ["Назад", "Back"],
+    checkAgain: ["Перевірити ще раз", "Check again"],
+    network: ["Мережа", "Network"],
+    searchAgain: ["Шукати ще раз", "Search again"],
+    networkName: ["Назва мережі", "Network name"],
+    wifiPassword: ["Пароль мережі", "Network password"],
+    connect: ["Підключити", "Connect"],
+    skip: ["Пропустити", "Skip"],
+    otherNetwork: ["Інша мережа", "Another network"],
+    openNetwork: ["без пароля", "no password"],
+    chooseNetwork: ["Вибрати мережу ще раз", "Choose the network again"],
+    doneStepWifi: ["Підключіть телефон або комп’ютер до домашньої мережі.", "Connect your phone or computer to your home network."],
+    doneStepOpen: ["Відкрийте", "Open"],
+
+    sessionEnded: ["Сеанс завершився. Увійдіть ще раз.", "Your session has ended. Sign in again."],
+    unreachable: ["Шлюз не відповідає. Пробую ще раз…", "Could not reach the gateway. Retrying…"],
+    enterPassword: ["Введіть пароль адміністратора.", "Enter the administrator password."],
+    tooManyAttempts: ["Забагато спроб. Спробуйте через {seconds} с.", "Too many attempts. Try again in {seconds} s."],
+    tryNow: ["Можна спробувати ще раз.", "You can try again now."],
+    wrongPassword: ["Неправильний пароль.", "Wrong password."],
+    tooManySessions: [
+      "Відкрито забагато сеансів. Вийдіть на іншому пристрої або зачекайте 15 хвилин.",
+      "Too many open sessions. Sign out elsewhere or wait 15 minutes.",
+    ],
+    signInFailed: ["Не вдалося увійти: {reason}", "Sign-in failed: {reason}"],
+    signInNow: ["Пароль створено. Увійдіть із ним.", "The password is created. Sign in with it."],
+    pressedBeforeBack: [
+      "Кнопку вже було натиснуто, тож шлюз зберіг пароль, який ви ввели. Увійдіть із ним.",
+      "The button was already pressed, so the gateway saved the password you had entered. Sign in with it.",
+    ],
+    otherPassword: [
+      "Адміністратора вже створено, але з іншим паролем. Увійдіть із ним.",
+      "There is already an administrator, with a different password. Sign in with that one.",
+    ],
+    continueAtAddress: [
+      "Пароль створено. Щоб підключити Wi-Fi, відкрийте шлюз за адресою нижче й увійдіть.",
+      "The password is created. To connect to Wi-Fi, open the gateway at the address below and sign in.",
+    ],
+
+    setupIntro: ["З ним ви входитимете у вебінтерфейс шлюзу.", "You will use it to sign in to the gateway."],
+    codeInvalid: ["Введіть код пристрою з наклейки повністю.", "Enter the complete device code from the label."],
+    codeWrong: ["Код не від цього шлюзу. Перевірте наклейку.", "This code is not for this gateway. Check the label."],
+    passwordShort: ["Пароль закороткий: треба щонайменше 8 символів.", "The password is too short: use at least 8 characters."],
+    passwordLong: ["Пароль задовгий.", "The password is too long."],
+    passwordsDiffer: ["Паролі не збігаються.", "The passwords do not match."],
+    pressIntro: [
+      "Так шлюз переконається, що ви поруч. Кнопку RESET не натискайте. Сторінка продовжить сама.",
+      "This shows the gateway that you are next to it. Do not press RESET. The page continues by itself.",
+    ],
+    pressTimeout: ["Кнопку не було натиснуто. Спробуйте ще раз.", "The button was not pressed. Try again."],
+    setupLost: ["Шлюз не відповідає. Перевірте, чи ви в його мережі.", "The gateway does not respond. Check that you are on its network."],
+    setupFailed: [
+      "Шлюз не зміг створити пароль. Спробуйте ще раз. Якщо не допоможе, зверніться до того, хто готував плату: на ній може бракувати заводських даних.",
+      "The gateway could not create the password. Try again. If that does not help, contact whoever prepared the board: its factory data may be missing.",
+    ],
+    expiredHelp: [
+      "Вимкніть і знову ввімкніть живлення шлюзу. Після запуску на налаштування є 10 хвилин.",
+      "Turn the gateway's power off and on. After it starts, you have 10 minutes to set it up.",
+    ],
+
+    searching: ["Шукаю мережі…", "Searching for networks…"],
+    searchFailed: ["Не вдалося знайти мережі. Спробуйте ще раз або введіть назву.", "Could not find networks. Search again or type the name."],
+    chooseHomeNetwork: ["Виберіть домашню мережу.", "Choose your home network."],
+    connecting: ["Підключаю. Це може тривати до 40 секунд…", "Connecting. This can take up to 40 seconds…"],
+    connectFailed: ["Не вдалося підключитися. Перевірте пароль мережі.", "Could not connect. Check the network password."],
+    wifiPasswordShort: ["Пароль Wi-Fi має щонайменше 8 символів.", "A Wi-Fi password has at least 8 characters."],
+    wifiPasswordLong: ["Назва мережі або пароль задовгі.", "The network name or password is too long."],
+    connected: ["Шлюз підключено до мережі «{ssid}».", "The gateway is connected to “{ssid}”."],
+    connectLost: [
+      "Зв’язок зі шлюзом перервався. Якщо його мережа зникла, він уже підключився до «{ssid}».",
+      "The connection to the gateway was lost. If its network is gone, it has joined “{ssid}”.",
+    ],
+  };
+
+  function initialLanguage() {
+    try {
+      const saved = window.localStorage.getItem("zgw-language");
+      if (saved === "uk" || saved === "en") {
+        return saved;
+      }
+    } catch (_error) {
+      // storage is blocked: use the browser's language
     }
-    if (addressWarning && addressLink) {
-      addressLink.textContent = gatewayOrigin;
-      addressLink.setAttribute("href", gatewayOrigin);
-      addressWarning.hidden = !gatewayOrigin || window.location.origin === gatewayOrigin;
+    return /^uk\b/i.test(String(window.navigator.language || "")) ? "uk" : "en";
+  }
+
+  let language = initialLanguage();
+  let gateState = { view: "signIn", message: "", values: {}, isError: false };
+
+  function text(key, values) {
+    const entry = TEXTS[key];
+    if (!entry) {
+      return "";
     }
-    if (loginGate) {
-      loginGate.hidden = false;
-    }
-    if (appRoot) {
-      appRoot.hidden = true;
-    }
-    if (loginPassword) {
-      loginPassword.focus();
+    return entry[language === "uk" ? 0 : 1].replace(/\{(\w+)\}/g, function (_match, name) {
+      return String(withDefault(values && values[name], ""));
+    });
+  }
+
+  function renderGateTexts() {
+    document.documentElement.lang = gate.root.hidden ? "en" : language; // the rest is English until #74
+    document.querySelectorAll("[data-t]").forEach(function (element) {
+      element.textContent = text(element.dataset.t);
+    });
+    document.querySelectorAll("[data-lang]").forEach(function (button) {
+      button.setAttribute("aria-pressed", String(button.dataset.lang === language));
+    });
+    gate.title.textContent = text(gateState.view + "Title");
+    gate.message.textContent = text(gateState.message, gateState.values);
+    gate.message.classList.toggle("error", gateState.isError);
+  }
+
+  function showMessage(key, isError, values) {
+    gateState.message = key;
+    gateState.values = values || {};
+    gateState.isError = Boolean(isError);
+    renderGateTexts();
+    if (gateState.isError) {
+      gate.root.scrollTop = 0; // the message is above the form
     }
   }
 
+  function showGate(view, key, isError, values) {
+    const changed = gateState.view !== view || gate.root.hidden;
+    gateState.view = view;
+    Object.keys(gate.views).forEach(function (name) {
+      gate.views[name].hidden = name !== view;
+    });
+    gate.root.hidden = false;
+    appRoot.hidden = true;
+    if (gateState.view === "setup") {
+      const fromLabel = Boolean(setupCode);
+      setup.codeOk.hidden = !fromLabel;
+      setup.codeRow.hidden = fromLabel;
+    }
+    gate.addressWarning.hidden = view === "done" || !atOtherAddress();
+    gate.addressLink.textContent = gatewayOrigin;
+    gate.addressLink.setAttribute("href", gatewayOrigin + (setupCode ? "/#setup=" + setupCode : ""));
+    showMessage(key, isError, values);
+    if (view === "signIn") {
+      loginPassword.focus();
+    } else if (changed) {
+      gate.root.scrollTop = 0;
+      gate.title.focus(); // announces the new step
+    }
+  }
+
+  // Commands are refused at any address but the gateway's own.
+  function atOtherAddress() {
+    return Boolean(gatewayOrigin) && window.location.origin !== gatewayOrigin;
+  }
+
+  function showLogin(key, isError, values) {
+    sessionActive = false;
+    csrfToken = "";
+    showGate("signIn", key, isError, values);
+  }
+
+  // The label's QR code carries the device code after "#", which browsers do
+  // not send. Take it and remove it from the address bar and this tab's
+  // history. The browser's own list of visited pages may still keep it.
+  function takeCodeFromAddress() {
+    const match = /^#setup=([0-9a-fA-F]+)$/.exec(window.location.hash);
+    if (!match) {
+      return "";
+    }
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    return match[1].toLowerCase();
+  }
+
+  let setupCode = takeCodeFromAddress();
+  let bootstrapRun = 0; // a new value stops an older session check
+  let setupAttempt = 0; // a new value stops the loop that waits for the button
+
   function startApp() {
     sessionActive = true;
-    if (loginGate) {
-      loginGate.hidden = true;
-    }
-    if (appRoot) {
-      appRoot.hidden = false;
-    }
-    if (logoutBtn) {
-      logoutBtn.hidden = !csrfToken; // development profile: no sessions
-    }
+    gate.root.hidden = true;
+    appRoot.hidden = false;
+    renderGateTexts();
+    logoutBtn.hidden = !csrfToken; // development profile: no sessions
     if (appStarted) {
       refreshAll();
       return;
@@ -1291,34 +1494,78 @@
     refreshAll();
   }
 
-  function delay(ms) {
-    return new Promise(function (resolve) {
-      window.setTimeout(resolve, ms);
-    });
+  async function needsNetwork() {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return !(await requestJson("/api/network")).connected;
+      } catch (error) {
+        log("network state unknown", error && error.message);
+        if (attempt >= 2 || !isConnectionError(error)) {
+          return false;
+        }
+        await sleep(600);
+      }
+    }
   }
 
   // Single entry point: the UI shows nothing until the device confirms a
   // session.
   //
-  // The three outcomes must be told apart, because they look identical to
-  // a user otherwise. A 401 is the normal not-signed-in path. A 404 means
-  // the development profile, where the v1 auth routes do not exist. Any
-  // other failure is the connection itself -- this device drops a small
-  // fraction of TLS handshakes under load, and treating that as "not
-  // signed in" silently threw the user back to the password prompt right
-  // after a successful sign-in, which reads as the password having been
-  // ignored. Those get retried, and if they keep failing they say so.
-  async function bootstrapSession() {
+  // The outcomes must be told apart, because they look identical to a user
+  // otherwise. A 401 is the normal not-signed-in path; its X-Setup header
+  // means that there is no administrator yet. A 404 means the development
+  // profile, where the v1 auth routes do not exist. Any other failure is the
+  // connection itself -- this device drops a small fraction of TLS
+  // handshakes under load, and treating that as "not signed in" silently
+  // threw the user back to the password prompt right after a successful
+  // sign-in, which reads as the password having been ignored. Those get
+  // retried, and if they keep failing they say so.
+  //
+  // `after` is "signIn" or "setup" when the user has just signed in: a gateway
+  // without a network then gets the Wi-Fi step first.
+  async function bootstrapSession(after) {
+    const run = (bootstrapRun += 1);
     for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
         const session = await requestJson("/api/v1/auth/session");
+        if (run !== bootstrapRun) {
+          return false;
+        }
         csrfToken = String(withDefault(session && session.csrf_token, ""));
-        startApp();
+        sessionActive = true;
+        const offerNetwork = Boolean(after) && (await needsNetwork());
+        if (run !== bootstrapRun) {
+          return false;
+        }
+        if (offerNetwork) {
+          if (!atOtherAddress()) {
+            showGate("wifi", "searching", false);
+            searchNetworks();
+            return true;
+          }
+          if (after === "setup") {
+            showLogin("continueAtAddress", false);
+            return true;
+          }
+        }
+        if (sessionActive) {
+          startApp();
+        }
         return true;
       } catch (error) {
+        if (run !== bootstrapRun) {
+          return false;
+        }
         const status = error && error.status;
         if (status === 401) {
-          showLogin("Sign in to continue.", false);
+          if (error.setup === "open") {
+            showGate("setup", "setupIntro", false);
+          } else if (error.setup) {
+            showGate("expired", "expiredHelp", false);
+          } else {
+            setupCode = "";
+            showLogin("", false);
+          }
           return false;
         }
         if (status === 404) {
@@ -1328,14 +1575,338 @@
         }
         log("session check failed, attempt", attempt + 1, error && error.message);
         if (attempt < 3) {
-          await delay(600);
+          await sleep(600);
+          if (run !== bootstrapRun) {
+            return false;
+          }
         }
       }
     }
-    showLogin("Could not reach the gateway. Retrying...", true);
-    window.setTimeout(bootstrapSession, 2000);
+    showLogin("unreachable", true);
+    window.setTimeout(function () {
+      if (run === bootstrapRun) {
+        bootstrapSession(after);
+      }
+    }, 2000);
     return false;
   }
+
+  // Same reasoning as bootstrapSession(): a dropped handshake must not be
+  // reported as a rejected password.
+  async function signIn(password) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await requestJson("/api/v1/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: password }),
+        });
+        return;
+      } catch (error) {
+        if (attempt >= 2 || (error && (error.status === 401 || error.status === 429))) {
+          throw error;
+        }
+        await sleep(600);
+      }
+    }
+  }
+
+  // --- First-time setup ---------------------------------------------------
+
+  const byteLength = (value) => new TextEncoder().encode(value).length;
+
+  function clearSetupSecrets() {
+    setupCode = "";
+    [setup.code, setup.password, setup.repeat].forEach(function (input) {
+      input.value = "";
+    });
+    gate.addressLink.setAttribute("href", gatewayOrigin); // it carried the code
+  }
+
+  async function submitSetup(event) {
+    event.preventDefault();
+    const code = setupCode || setup.code.value.replace(/[\s:-]/g, "").toLowerCase();
+    const password = setup.password.value;
+    const body = JSON.stringify({ proof_of_possession: code, admin_password: password });
+    if (!/^([0-9a-f]{2}){16,64}$/.test(code)) {
+      setupCode = "";
+      showGate("setup", "codeInvalid", true);
+      return;
+    }
+    if (Array.from(password).length < 8) {
+      showMessage("passwordShort", true);
+      return;
+    }
+    if (byteLength(password) > 127 || byteLength(body) > 255) {
+      showMessage("passwordLong", true); // the firmware's limits
+      return;
+    }
+    if (password !== setup.repeat.value) {
+      showMessage("passwordsDiffer", true);
+      return;
+    }
+
+    // Send the request before asking for the button: the gateway checks the
+    // code first, so a press is not spent on a wrong one.
+    const attempt = (setupAttempt += 1);
+    const deadline = Date.now() + setupPressMs;
+    let reached = false;
+    gate.views.setup.querySelector("button").disabled = true;
+    try {
+      while (attempt === setupAttempt) {
+        try {
+          await requestJson("/api/v1/provisioning/enroll", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: body,
+            timeoutMs: 15000,
+          });
+          if (attempt !== setupAttempt) {
+            clearSetupSecrets();
+            showLogin("pressedBeforeBack", false);
+            return;
+          }
+          await finishSetup(password, true);
+          return;
+        } catch (error) {
+          if (attempt !== setupAttempt && error.status !== 409) {
+            return;
+          }
+          reached = Boolean(error.status);
+          if (error.status === 403) {
+            if (gateState.view !== "press") {
+              showGate("press", "pressIntro", false);
+            }
+          } else if (error.status === 401) {
+            setupCode = "";
+            showGate("setup", "codeWrong", true);
+            return;
+          } else if (error.status === 409) {
+            // Setup is closed: either its time is over, or an earlier answer
+            // got lost and the password is already saved. Signing in tells.
+            await finishSetup(password, false);
+            return;
+          } else if (error.status) {
+            showGate("setup", "setupFailed", true);
+            return;
+          }
+        }
+        if (Date.now() > deadline) {
+          showGate("setup", reached ? "pressTimeout" : "setupLost", true);
+          return;
+        }
+        await sleep(setupPressPollMs);
+      }
+    } finally {
+      gate.views.setup.querySelector("button").disabled = false;
+    }
+  }
+
+  // Never throws: submitSetup() would take that for a failed enrollment.
+  // `saved` is false when it is not known whether the gateway has the password.
+  async function finishSetup(password, saved) {
+    try {
+      await signIn(password);
+    } catch (error) {
+      if (error && error.status === 503 && error.message === "capability_unavailable") {
+        showGate("expired", "expiredHelp", false); // still no administrator
+      } else if (!saved && isConnectionError(error)) {
+        showGate("setup", "setupLost", true);
+      } else {
+        clearSetupSecrets();
+        showLogin(saved ? "signInNow" : error && error.status === 401 ? "otherPassword" : "", false);
+      }
+      return;
+    }
+    clearSetupSecrets();
+    await bootstrapSession("setup");
+  }
+
+  function selectedNetwork() {
+    const radio = setup.networks.querySelector("input:checked");
+    if (!radio || radio.value === "other") {
+      return { ssid: radio ? setup.ssid.value : "", open: false, other: Boolean(radio) };
+    }
+    return { ssid: radio.dataset.ssid, open: radio.dataset.open === "true", other: false };
+  }
+
+  function updateNetworkFields() {
+    const selected = selectedNetwork();
+    setup.ssidRow.hidden = !selected.other;
+    setup.wifiPasswordRow.hidden = selected.open;
+  }
+
+  function renderNetworks(networks) {
+    const strongest = new Map();
+    networks.forEach(function (network) {
+      const known = strongest.get(network.ssid);
+      if (network.ssid && (!known || network.rssi > known.rssi)) {
+        strongest.set(network.ssid, network);
+      }
+    });
+    const list = Array.from(strongest.values()).sort((a, b) => b.rssi - a.rssi);
+    setup.networks.textContent = "";
+    list.concat([null]).forEach(function (network) {
+      const label = document.createElement("label");
+      const radio = document.createElement("input");
+      const name = document.createElement("span");
+      radio.type = "radio";
+      radio.name = "setup-network";
+      if (network) {
+        radio.value = "listed";
+        radio.dataset.ssid = network.ssid;
+        radio.dataset.open = String(Boolean(network.is_open));
+        name.textContent = network.ssid;
+      } else {
+        radio.value = "other";
+        radio.checked = list.length === 0;
+        name.dataset.t = "otherNetwork";
+      }
+      label.append(radio, name);
+      if (network && network.is_open) {
+        const note = document.createElement("small");
+        note.dataset.t = "openNetwork";
+        label.append(note);
+      }
+      setup.networks.append(label);
+    });
+    updateNetworkFields();
+  }
+
+  function setWifiBusy(busy) {
+    [setup.rescan, setup.wifiSubmit].forEach(function (button) {
+      button.disabled = busy;
+    });
+  }
+
+  async function searchNetworks() {
+    setWifiBusy(true);
+    setup.networks.textContent = "";
+    updateNetworkFields();
+    showMessage("searching", false);
+    try {
+      const accepted = await requestJson("/api/network/scan");
+      const result = await pollNetworkResult(extractRequestId(accepted), 25000, 500);
+      if (!result.ok || !Array.isArray(result.networks)) {
+        throw new Error("scan_failed");
+      }
+      renderNetworks(result.networks);
+      showMessage("chooseHomeNetwork", false);
+    } catch (error) {
+      log("setup scan failed", error && error.message);
+      if (sessionActive) {
+        renderNetworks([]);
+        showMessage("searchFailed", true);
+      }
+    } finally {
+      setWifiBusy(false);
+    }
+  }
+
+  function showWifiDone(ssid, lost) {
+    const address = gatewayOrigin || window.location.origin;
+    setup.openLink.textContent = address;
+    setup.openLink.setAttribute("href", address);
+    setup.doneBack.hidden = !lost;
+    showGate("done", lost ? "connectLost" : "connected", false, { ssid: ssid });
+  }
+
+  async function submitSetupWifi(event) {
+    event.preventDefault();
+    const network = selectedNetwork();
+    const password = network.open ? "" : setup.wifiPassword.value;
+    const body = JSON.stringify({ ssid: network.ssid, password: password, save_credentials: true });
+    if (!network.ssid) {
+      showMessage("chooseHomeNetwork", true);
+      return;
+    }
+    // An empty password is allowed for a typed name: that network may be open.
+    if ((password || !network.other) && !network.open && byteLength(password) < 8) {
+      showMessage("wifiPasswordShort", true);
+      return;
+    }
+    if (byteLength(network.ssid) > 32 || byteLength(password) > 64) {
+      showMessage("wifiPasswordLong", true);
+      return;
+    }
+    setWifiBusy(true);
+    setup.wifiSkip.disabled = true;
+    showMessage("connecting", false);
+    try {
+      const accepted = await requestJson("/api/network/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: body,
+      });
+      const result = await pollNetworkResult(extractRequestId(accepted), wifiConnectTimeoutMs, 700);
+      if (result.ok) {
+        setup.wifiPassword.value = "";
+        showWifiDone(network.ssid, false);
+      } else {
+        showMessage("connectFailed", true);
+      }
+    } catch (error) {
+      if (!sessionActive) {
+        return; // the sign-in form is on screen
+      }
+      if (!isConnectionError(error)) {
+        showMessage("connectFailed", true);
+      } else {
+        // The access point moves to the router's channel, so a phone often
+        // drops off right when the gateway has connected.
+        showWifiDone(network.ssid, true);
+      }
+    } finally {
+      setWifiBusy(false);
+      setup.wifiSkip.disabled = false;
+    }
+  }
+
+  function bindShowPassword(checkbox, inputs) {
+    bind(checkbox, "change", function () {
+      inputs.forEach(function (input) {
+        input.type = checkbox.checked ? "text" : "password";
+      });
+    });
+  }
+
+  document.querySelectorAll("[data-lang]").forEach(function (button) {
+    button.addEventListener("click", function () {
+      language = button.dataset.lang;
+      try {
+        window.localStorage.setItem("zgw-language", language);
+      } catch (_error) {
+        // storage is blocked: the choice lasts until the page closes
+      }
+      renderGateTexts();
+    });
+  });
+  window.addEventListener("hashchange", function () {
+    const code = takeCodeFromAddress();
+    const waiting = ["setup", "expired"].includes(gateState.view) && !gate.root.hidden;
+    if (code && waiting) {
+      setupCode = code;
+      showGate(gateState.view, gateState.message, gateState.isError, gateState.values);
+    }
+  });
+  bind(gate.views.setup, "submit", submitSetup);
+  bindShowPassword(byId("setup-show"), [setup.password, setup.repeat]);
+  bindShowPassword(byId("setup-wifi-show"), [setup.wifiPassword]);
+  bind(byId("setup-cancel"), "click", function () {
+    setupAttempt += 1;
+    showGate("setup", "setupIntro", false);
+  });
+  bind(byId("setup-recheck"), "click", function () {
+    bootstrapSession();
+  });
+  bind(setup.networks, "change", updateNetworkFields);
+  bind(setup.rescan, "click", searchNetworks);
+  bind(gate.views.wifi, "submit", submitSetupWifi);
+  bind(setup.wifiSkip, "click", startApp);
+  bind(setup.doneBack, "click", function () {
+    showGate("wifi", "searching", false);
+    searchNetworks();
+  });
 
   bind(logoutBtn, "click", async function () {
     logoutBtn.disabled = true;
@@ -1353,65 +1924,39 @@
 
   bind(loginForm, "submit", async function (event) {
     event.preventDefault();
-    const password = loginPassword ? loginPassword.value : "";
+    const password = loginPassword.value;
     if (!password) {
-      showLogin("Enter the administrator password.", true);
+      showLogin("enterPassword", true);
       return;
     }
-    if (loginSubmit) {
-      loginSubmit.disabled = true;
-    }
+    loginSubmit.disabled = true;
+    bootstrapRun += 1;
     try {
-      // Same reasoning as bootstrapSession(): a dropped handshake must not
-      // be reported as a rejected password.
-      let signedIn = false;
-      let lastError = null;
-      for (let attempt = 0; attempt < 3 && !signedIn; attempt += 1) {
-        try {
-          await requestJson("/api/v1/auth/login", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ password: password }),
-          });
-          signedIn = true;
-        } catch (error) {
-          lastError = error;
-          if (error && (error.status === 401 || error.status === 429)) {
-            break;
-          }
-          if (attempt < 2) {
-            await delay(600);
-          }
-        }
-      }
-      if (!signedIn) {
-        throw lastError || new Error("sign-in failed");
-      }
-      if (loginPassword) {
-        loginPassword.value = "";
-      }
-      await bootstrapSession();
+      await signIn(password);
+      loginPassword.value = "";
+      await bootstrapSession("signIn");
     } catch (error) {
       const status = error && error.status;
-      const reason = error && error.message ? error.message : "sign-in failed";
+      const reason = error && error.message ? error.message : "unknown";
       if (status === 429) {
         const seconds = error.retryAfter || 60;
-        showLogin("Too many attempts. Try again in " + String(seconds) + " s.", true);
-        await delay(seconds * 1000);
+        showLogin("tooManyAttempts", true, { seconds: seconds });
+        await sleep(seconds * 1000);
         if (!sessionActive) {
-          showLogin("You can try again now.", false);
+          showLogin("tryNow", false);
         }
       } else if (status === 401) {
-        showLogin("Wrong password.", true);
+        showLogin("wrongPassword", true);
       } else if (reason === "no_capacity") {
-        showLogin("Too many open sessions. Sign out elsewhere or wait 15 minutes.", true);
+        showLogin("tooManySessions", true);
       } else {
-        showLogin("Sign-in failed (connection): " + reason, true);
+        showLogin("signInFailed", true, { reason: reason });
+        if (isConnectionError(error)) {
+          bootstrapSession(); // notices when the gateway is back
+        }
       }
     } finally {
-      if (loginSubmit) {
-        loginSubmit.disabled = false;
-      }
+      loginSubmit.disabled = false;
     }
   });
 

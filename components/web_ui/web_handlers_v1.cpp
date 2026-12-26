@@ -534,7 +534,9 @@ esp_err_t network_connect_post_handler_v1(httpd_req_t* req) {
         return send_api_v1_error(req, ApiV1ErrorCode::kInvalidRequest);
     }
     char password[65]{};
-    (void)find_json_string_field(body, "password", password, sizeof(password));
+    if (!find_json_string_field(body, "password", password, sizeof(password)) && has_json_field(body, "password")) {
+        return send_api_v1_error(req, ApiV1ErrorCode::kInvalidRequest);
+    }
     bool save_credentials = true;
     (void)find_json_bool_field(body, "save_credentials", &save_credentials);
 
