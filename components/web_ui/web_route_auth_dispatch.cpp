@@ -21,6 +21,9 @@
 #include <algorithm>
 #include <iterator>
 
+#include "admin_verifier.hpp"
+#include "commissioning_window.hpp"
+#include "hal_time.h"
 #include "web_v1_common.hpp"
 
 namespace web_ui {
@@ -58,6 +61,14 @@ esp_err_t authenticated_dispatch_trampoline(httpd_req_t* req) {
         const char* const gateway_origin = binding->context->expected_origin;
         if (gateway_origin != nullptr && gateway_origin[0] != '\0') {
             (void)httpd_resp_set_hdr(req, "X-Gateway-Origin", gateway_origin);
+        }
+        // Tells the page to offer the first-time setup instead of sign-in.
+        // Sign-in already answers differently while there is no administrator.
+        if (result == service::RouteAuthResult::kUnauthenticated && !service::admin_credential_exists()) {
+            const service::CommissioningWindowState* const window = binding->context->commissioning_window;
+            const bool open =
+                window != nullptr && service::commissioning_window_is_active(*window, hal_time_now_ms());
+            (void)httpd_resp_set_hdr(req, "X-Setup", open ? "open" : "expired");
         }
         return send_v1_auth_error(req, result);
     }

@@ -211,6 +211,11 @@ jobs:
           /tmp/label-venv/bin/pip install --quiet segno==1.6.6
           /tmp/label-venv/bin/python -m unittest scripts/test_make_device_label.py -v
 
+      - name: Run web UI first-time setup tests
+        run: |
+          npm install --silent --no-save --prefix /tmp/web-ui-tests jsdom@26.1.0
+          NODE_PATH=/tmp/web-ui-tests/node_modules node --test test/web_ui/first_time_setup.test.js
+
   reporting-regression:
     name: Reporting Regression Suite (Blocking)
     if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}

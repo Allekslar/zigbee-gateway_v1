@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <cstring>
+#include <string>
 
 #include "service_public_types.hpp"
 #include "web_dto.hpp"
@@ -53,6 +54,29 @@ int main() {
     
     const char* invalid_json = "{\"val\": \"not_a_number\"}";
     assert(!web_ui::find_json_u32_field(invalid_json, "val", &u32_val));
+
+    // Escapes must be decoded: a password with a quote used to be cut there.
+    const auto decode = [](const char* body, std::size_t capacity = 32U) -> std::string {
+        char value[32]{};
+        return web_ui::find_json_string_field(body, "p", value, capacity) ? value : "<refused>";
+    };
+    assert(decode(R"({"p":"a\"b\\c\/d","q":1})") == "a\"b\\c/d");
+    assert(decode(R"({"p":"\u0009\t\u00e9\u20AC"})") == "\t\t\xC3\xA9\xE2\x82\xAC");
+    assert(decode("{\"p\":\"\xD0\x94\xD1\x96\xD0\xBC\"}") == "\xD0\x94\xD1\x96\xD0\xBC");
+    assert(decode(R"({"q":"\"p\":\"x","p":"real"})") == "real");
+    assert(decode(R"({"p":""})").empty());
+    for (const char* bad : {R"({"p":"a)", R"({"p":"a\)", R"({"p":"\x"})", R"({"p":"\u12"})", R"({"p":"\u0000"})",
+                            R"({"p":"\ud800"})"}) {
+        assert(decode(bad) == "<refused>");
+    }
+    assert(decode(R"({"p":"abc"})", 4U) == "abc");
+    assert(decode(R"({"p":"abcd"})", 4U) == "<refused>");
+    assert(decode(R"({"p":"ab\u20AC"})", 5U) == "<refused>");
+
+    char leftover[4] = "old";
+    assert(!web_ui::find_json_string_field(R"({"p":"abcd"})", "p", leftover, sizeof(leftover)));
+    assert(leftover[0] == '\0');
+    assert(web_ui::has_json_field(R"({"p":5})", "p") && !web_ui::has_json_field(R"({"p":5})", "q"));
 
     web_ui::DeviceDto dto{};
     assert(dto.short_addr == 0U);
