@@ -33,7 +33,11 @@ function open(t, options = {}) {
     pretendToBeVisual: true,
   });
   const { window } = dom;
-  t.after(() => window.close());
+  let closed = false;
+  t.after(() => {
+    closed = true;
+    window.close();
+  });
   const realSetTimeout = window.setTimeout.bind(window);
   window.setTimeout = (callback, ms) => realSetTimeout(callback, (ms || 0) / SPEED);
   window.setInterval = () => 0;
@@ -41,6 +45,7 @@ function open(t, options = {}) {
     window.Date.now = options.now;
   }
   window.console.log = () => {};
+  window.scrollTo = () => {};
   window.TextEncoder = TextEncoder;
   Object.defineProperty(window.navigator, "language", { value: options.language || "en-US" });
 
@@ -65,6 +70,8 @@ function open(t, options = {}) {
     }
     if (!gateway.loggedIn) return [401, { error: "unauthenticated" }];
     if (url === "/api/network") return [200, { connected: gateway.connected }];
+    if (url === "/api/network/credentials/status") return [202, { request_id: 3 }];
+    if (url.includes("request_id=3&")) return [200, { ready: true, ok: true, saved: false }];
     if (url === "/api/network/scan") return [202, { request_id: 1 }];
     if (url === "/api/network/connect") {
       gateway.wifi = body;
@@ -76,13 +83,14 @@ function open(t, options = {}) {
   }
 
   window.fetch = async (url, init = {}) => {
+    if (closed) return new Promise(() => {});
     const method = init.method || "GET";
     gateway.calls.push(method + " " + url);
     const result = gateway.drop(url, "before") ? null : answer(url, method, init.body && JSON.parse(init.body));
     if (!result || gateway.drop(url, "after")) throw new TypeError("Load failed"); // Safari's text
     const [status, payload, headers = {}] = result;
     const all = Object.assign({}, status === 401 ? { "X-Gateway-Origin": ORIGIN } : {}, headers);
-    return { ok: status < 400, status, headers: { get: (name) => all[name] || null }, text: async () => JSON.stringify(payload) };
+    return { ok: status < 400, status, headers: { get: (name) => all[name] || null }, text: async () => (closed ? new Promise(() => {}) : JSON.stringify(payload)) };
   };
   window.eval(SCRIPT);
 
@@ -310,6 +318,7 @@ test("signing in to a gateway without a network offers Wi-Fi, and one lost answe
   assert.strictEqual(lost.size, 2);
   page.$("setup-wifi-skip").click();
   assert(!page.hidden("app-root"));
+  await page.until(() => page.gateway.calls.includes("GET /api/ota"), "the app has loaded");
 });
 
 test("setup time runs out and the connection drops: no claim that the password exists", async (t) => {
@@ -410,11 +419,7 @@ test("an administrator with another password already exists", async (t) => {
 
 // jsdom does not resolve the cascade, so this checks the rule itself.
 test("no style can show a hidden element", () => {
-  const rule = /([^}]*)\{\s*display: none !important;/.exec(CSS);
-  assert(rule, "the rule is missing");
-  for (const selector of [".gate[hidden]", ".gate [hidden]", "#app-root[hidden]"]) {
-    assert(rule[1].includes(selector), selector);
-  }
+  assert.match(CSS, /^\[hidden\] \{ display: none !important; \}$/m);
 });
 
 test("every text exists in both languages", () => {

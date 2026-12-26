@@ -4,12 +4,12 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Zigbee Gateway</title>
     <link rel="stylesheet" href="style.css?v=__ASSET_VERSION__" />
   </head>
   <body>
-    <div id="toast-message" class="toast-message" aria-live="polite" hidden></div>
+    <div id="toast" class="toast" role="status" hidden></div>
     <!-- Sign-in and first-time setup. Texts come from TEXTS in app.js. -->
     <div id="login-gate" class="gate" hidden>
       <div class="gate-box">
@@ -21,19 +21,19 @@
           </div>
         </div>
         <h1 id="gate-title" tabindex="-1"></h1>
-        <p id="login-message" class="gate-message" role="status"></p>
-        <p id="address-warning" class="gate-note" hidden>
+        <p id="login-message" class="form-note" role="status"></p>
+        <p id="address-warning" class="note" hidden>
           <span data-t="addressWarning"></span>
           <a id="address-link"></a>
         </p>
 
-        <form id="login-form" class="gate-card" hidden>
+        <form id="login-form" class="card" hidden>
           <label for="login-password" data-t="adminPassword"></label>
           <input id="login-password" type="password" autocomplete="current-password" required />
           <button id="login-submit" type="submit" data-t="signIn"></button>
         </form>
 
-        <form id="setup-form" class="gate-card" novalidate hidden>
+        <form id="setup-form" class="card" novalidate hidden>
           <p id="setup-code-ok" class="gate-ok" data-t="codeFromLabel" hidden></p>
           <div id="setup-code-row" class="field">
             <label for="setup-code" data-t="deviceCode"></label>
@@ -53,7 +53,7 @@
           <button id="setup-submit" type="submit" data-t="createPassword"></button>
         </form>
 
-        <div id="setup-press" class="gate-card" hidden>
+        <div id="setup-press" class="card" hidden>
           <svg class="board" viewBox="0 0 208 112" aria-hidden="true">
             <rect class="board-pcb" x="14" y="12" width="190" height="88" rx="10" />
             <rect class="board-chip" x="118" y="28" width="68" height="56" rx="5" />
@@ -65,11 +65,11 @@
           <button id="setup-cancel" type="button" class="quiet" data-t="back"></button>
         </div>
 
-        <div id="setup-expired" class="gate-card" hidden>
+        <div id="setup-expired" class="card" hidden>
           <button id="setup-recheck" type="button" data-t="checkAgain"></button>
         </div>
 
-        <form id="setup-wifi" class="gate-card" novalidate hidden>
+        <form id="setup-wifi" class="card" novalidate hidden>
           <fieldset>
             <legend data-t="network"></legend>
             <div id="setup-networks" class="networks"></div>
@@ -88,7 +88,7 @@
           <button id="setup-wifi-skip" type="button" class="quiet" data-t="skip"></button>
         </form>
 
-        <div id="setup-done" class="gate-card" hidden>
+        <div id="setup-done" class="card" hidden>
           <ol>
             <li data-t="doneStepWifi"></li>
             <li><span data-t="doneStepOpen"></span> <a id="setup-open"></a></li>
@@ -97,216 +97,187 @@
         </div>
       </div>
     </div>
-    <main class="page" id="app-root" hidden>
-      <header class="page-header">
-        <div>
-          <h1>Zigbee Gateway</h1>
-          <p class="subtitle">Phase 1 control panel</p>
-        </div>
-        <div class="header-actions">
-          <button id="refresh-all-btn" type="button">Refresh All</button>
-          <button id="logout-btn" class="secondary" type="button" hidden>Sign out</button>
-        </div>
-      </header>
+    <svg hidden>
+      <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8M6.5 6.8a8 8 0 1 0 11 0" /></symbol>
+      <symbol id="i-temperature" viewBox="0 0 24 24"><path d="M10 13.5V5a2 2 0 1 1 4 0v8.5a4 4 0 1 1-4 0z" /></symbol>
+      <symbol id="i-motion" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2" /><path d="M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M5 19a10 10 0 0 1 0-14M19 5a10 10 0 0 1 0 14" /></symbol>
+      <symbol id="i-contact" viewBox="0 0 24 24"><path d="M6 21V3h12v18M3 21h18M14.5 12v.5" /></symbol>
+      <symbol id="i-other" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3" /><path d="M12 12v.01" /></symbol>
+      <symbol id="i-devices" viewBox="0 0 24 24"><path d="M5.5 4H9a1.5 1.5 0 0 1 1.5 1.5V9A1.5 1.5 0 0 1 9 10.5H5.5A1.5 1.5 0 0 1 4 9V5.5A1.5 1.5 0 0 1 5.5 4zM15 4h3.5A1.5 1.5 0 0 1 20 5.5V9a1.5 1.5 0 0 1-1.5 1.5H15A1.5 1.5 0 0 1 13.5 9V5.5A1.5 1.5 0 0 1 15 4zM5.5 13.5H9a1.5 1.5 0 0 1 1.5 1.5v3.5A1.5 1.5 0 0 1 9 20H5.5A1.5 1.5 0 0 1 4 18.5V15a1.5 1.5 0 0 1 1.5-1.5zM15 13.5h3.5A1.5 1.5 0 0 1 20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15a1.5 1.5 0 0 1-1.5-1.5V15a1.5 1.5 0 0 1 1.5-1.5z" /></symbol>
+      <symbol id="i-network" viewBox="0 0 24 24"><path d="M3 9.5a13 13 0 0 1 18 0M6.5 13a8 8 0 0 1 11 0M10 16.5a3 3 0 0 1 4 0M12 19.5v.01" /></symbol>
+      <symbol id="i-updates" viewBox="0 0 24 24"><path d="M12 19V6M6.5 11.5 12 6l5.5 5.5" /></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="i-out" viewBox="0 0 24 24"><path d="M10 4H5v16h5M14 8l4 4-4 4M18 12H9" /></symbol>
+    </svg>
+    <div id="app-root" class="app" hidden>
+      <nav class="nav" data-t-label="sections">
+        <strong class="brand">Zigbee Gateway</strong>
+          <a href="#devices"><svg class="icon" aria-hidden="true"><use href="#i-devices" /></svg><span data-t="devicesTitle"></span></a>
+          <a href="#network"><svg class="icon" aria-hidden="true"><use href="#i-network" /></svg><span data-t="networkTitle"></span></a>
+          <a href="#updates"><svg class="icon" aria-hidden="true"><use href="#i-updates" /></svg><span data-t="updatesTitle"></span></a>
+          <a href="#settings"><svg class="icon" aria-hidden="true"><use href="#i-settings" /></svg><span data-t="settingsTitle"></span></a>
+        <button type="button" class="nav-out" data-logout hidden><svg class="icon" aria-hidden="true"><use href="#i-out" /></svg><span data-t="signOut"></span></button>
+      </nav>
+      <main class="main">
+        <p id="app-address-warning" class="note" hidden>
+          <span data-t="addressWarning"></span>
+          <a id="app-address-link"></a>
+        </p>
 
-      <section class="card" aria-labelledby="network-title">
-        <h2 id="network-title">Network</h2>
-        <div class="grid-2">
-          <div>
-            <span class="label">Connected:</span>
-            <strong id="network-connected">-</strong>
+        <section id="page-devices" aria-labelledby="devices-title">
+          <header class="page-head">
+            <h1 id="devices-title" tabindex="-1" data-t="devicesTitle"></h1>
+            <button id="join-open" type="button" class="pill"><svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg><span id="join-open-text"></span></button>
+          </header>
+          <div class="summary" role="status">
+            <strong id="summary-title"></strong>
+            <span id="summary-text"></span>
           </div>
-          <div>
-            <span class="label">Revision:</span>
-            <strong id="network-revision">-</strong>
+          <div id="tiles" class="tiles"></div>
+          <div class="card overview">
+            <a href="#network"><span data-t="homeWifi"></span><strong id="overview-wifi">–</strong></a>
+            <a href="#network"><span>MQTT</span><strong id="overview-mqtt">–</strong></a>
+            <a href="#updates"><span data-t="firmware"></span><strong id="overview-firmware">–</strong></a>
           </div>
-          <div>
-            <span class="label">Credentials:</span>
-            <strong id="wifi-credentials-status">-</strong>
+        </section>
+
+        <section id="page-network" aria-labelledby="network-title" hidden>
+          <h1 id="network-title" tabindex="-1" data-t="networkTitle"></h1>
+          <div class="card">
+          <dl class="facts">
+            <div><dt data-t="homeWifi"></dt><dd id="network-connected">–</dd></div>
+            <div><dt data-t="savedNetwork"></dt><dd id="network-saved">–</dd></div>
+            <div><dt data-t="mqttServer"></dt><dd id="mqtt-state">–</dd></div>
+            <div id="mqtt-broker-row" hidden><dt data-t="address"></dt><dd id="mqtt-broker">–</dd></div>
+          </dl>
+            <button id="network-refresh" type="button" class="quiet" data-t="checkNow"></button>
           </div>
-          <div>
-            <span class="label">Saved SSID:</span>
-            <strong id="wifi-credentials-ssid">-</strong>
+          <form id="wifi-form" class="card" novalidate>
+            <h2 data-t="changeNetwork"></h2>
+            <p id="wifi-note" class="form-note" role="status"></p>
+            <fieldset id="wifi-list" hidden>
+              <legend data-t="network"></legend>
+              <div id="wifi-networks" class="networks"></div>
+            </fieldset>
+            <button id="wifi-scan" type="button" class="quiet" data-t="findNetworks"></button>
+            <div id="wifi-details" class="stack" hidden>
+              <div id="wifi-ssid-row" class="field" hidden>
+                <label for="wifi-ssid" data-t="networkName"></label>
+                <input id="wifi-ssid" type="text" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false" />
+              </div>
+              <div id="wifi-password-row" class="field">
+                <label for="wifi-password" data-t="wifiPassword"></label>
+                <input id="wifi-password" type="password" maxlength="64" autocomplete="off" />
+              </div>
+              <label class="check"><input id="wifi-show" type="checkbox" /><span data-t="showPassword"></span></label>
+              <label class="check"><input id="wifi-save" type="checkbox" checked /><span data-t="rememberNetwork"></span></label>
+              <button id="wifi-submit" type="submit" data-t="connect"></button>
+            </div>
+          </form>
+        </section>
+
+        <section id="page-updates" aria-labelledby="updates-title" hidden>
+          <h1 id="updates-title" tabindex="-1" data-t="updatesTitle"></h1>
+          <div class="card">
+          <dl class="facts">
+            <div><dt data-t="installedVersion"></dt><dd id="ota-current">–</dd></div>
+            <div id="ota-target-row" hidden><dt data-t="newVersion"></dt><dd id="ota-target">–</dd></div>
+            <div><dt data-t="state"></dt><dd id="ota-stage">–</dd></div>
+          </dl>
+            <progress id="ota-progress" max="100" value="0" data-t-label="downloadProgress" hidden></progress>
           </div>
-          <div>
-            <span class="label">MQTT Enabled:</span>
-            <strong id="mqtt-enabled">-</strong>
+          <form id="ota-form" class="card" novalidate>
+            <h2 data-t="installUpdate"></h2>
+            <p id="ota-note" class="form-note" role="status"></p>
+            <div class="field">
+              <span id="ota-label" class="field-name" data-t="updateFile"></span>
+              <input id="ota-manifest" type="file" accept=".json,application/json" aria-labelledby="ota-label ota-file" aria-describedby="ota-hint" />
+              <label id="ota-file" for="ota-manifest" class="file"></label>
+              <small id="ota-hint" data-t="updateFileHint"></small>
+            </div>
+            <button id="ota-submit" type="submit" data-t="install"></button>
+          </form>
+        </section>
+
+        <section id="page-settings" aria-labelledby="settings-title" hidden>
+          <h1 id="settings-title" tabindex="-1" data-t="settingsTitle"></h1>
+          <div class="card">
+            <div class="row">
+              <h2>Мова / Language</h2>
+              <div class="lang" role="group" aria-label="Мова / Language">
+                <button type="button" data-lang="uk" lang="uk">Українська</button>
+                <button type="button" data-lang="en" lang="en">English</button>
+              </div>
+            </div>
           </div>
-          <div>
-            <span class="label">MQTT Connected:</span>
-            <strong id="mqtt-connected">-</strong>
+          <form id="config-form" class="card" novalidate>
+            <h2 data-t="deviceCommands"></h2>
+            <p id="config-note" class="form-note" role="status"></p>
+            <div class="field">
+              <label for="config-timeout" data-t="commandTimeout"></label>
+              <input id="config-timeout" type="number" inputmode="numeric" min="1" step="1" />
+            </div>
+            <div class="field">
+              <label for="config-retries" data-t="commandRetries"></label>
+              <input id="config-retries" type="number" inputmode="numeric" min="0" max="5" step="1" />
+            </div>
+            <button id="config-submit" type="submit" data-t="save"></button>
+          </form>
+          <details class="card">
+            <summary data-t="technicalDetails"></summary>
+          <dl class="facts">
+            <div><dt data-t="lastCommand"></dt><dd id="tech-command">–</dd></div>
+            <div><dt data-t="reconnectFailures"></dt><dd id="tech-reconnects">–</dd></div>
+            <div><dt data-t="revisions"></dt><dd id="tech-revisions">–</dd></div>
+            <div><dt data-t="lastRequest"></dt><dd id="tech-request">–</dd></div>
+          </dl>
+          </details>
+          <button type="button" class="quiet settings-out" data-logout hidden data-t="signOut"></button>
+        </section>
+      </main>
+
+      <dialog id="join-dialog" aria-labelledby="join-title">
+        <h2 id="join-title" tabindex="-1" autofocus data-t="addDevice"></h2>
+        <p id="join-note" class="form-note" role="status"></p>
+        <strong id="join-left" hidden></strong>
+        <form id="join-form" class="stack" novalidate>
+          <div class="field">
+            <label for="join-duration" data-t="searchTime"></label>
+            <select id="join-duration">
+              <option value="60" data-t="minute1"></option>
+              <option value="120" data-t="minutes2"></option>
+              <option value="240" data-t="minutes4"></option>
+            </select>
           </div>
-          <div>
-            <span class="label">MQTT Last Error:</span>
-            <strong id="mqtt-last-error">-</strong>
-          </div>
-          <div>
-            <span class="label">MQTT Broker:</span>
-            <strong id="mqtt-broker-endpoint">-</strong>
-          </div>
-        </div>
-        <div class="actions">
-          <button id="network-refresh-btn" type="button">Refresh Network</button>
-          <button id="network-scan-btn" type="button" class="secondary">Scan Wi-Fi</button>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>SSID</th>
-                <th>RSSI</th>
-                <th>Open</th>
-              </tr>
-            </thead>
-            <tbody id="wifi-scan-body">
-              <tr>
-                <td colspan="3">Not scanned</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <form id="wifi-connect-form">
-          <div class="form-grid">
-            <label>
-              SSID
-              <input id="wifi-ssid" name="ssid" type="text" maxlength="32" autocomplete="username" required />
-            </label>
-            <label>
-              Password
-              <input id="wifi-password" name="password" type="password" maxlength="64" autocomplete="current-password" />
-            </label>
-          </div>
-          <label class="inline-checkbox">
-            <input id="wifi-save-credentials" type="checkbox" checked />
-            Save credentials in NVS
-          </label>
-          <div class="actions">
-            <button type="submit">Connect Wi-Fi</button>
-          </div>
+          <button id="join-submit" type="submit" data-t="startSearch"></button>
         </form>
-      </section>
+        <ul id="join-found" class="found" hidden></ul>
+        <button type="button" class="quiet" data-close data-t="close"></button>
+      </dialog>
 
-      <section class="card" aria-labelledby="devices-title">
-        <h2 id="devices-title">Devices</h2>
-        <form id="device-join-form">
-          <div class="form-grid">
-            <label>
-              Join Window (seconds)
-              <input id="device-join-duration" name="duration_seconds" type="number" min="1" max="255" step="1" value="30" required />
-            </label>
-          </div>
-          <div class="actions">
-            <button id="device-join-btn" type="button">Join Device</button>
-          </div>
+      <dialog id="device-dialog" aria-labelledby="device-title">
+        <h2 id="device-title" tabindex="-1" autofocus></h2>
+        <div id="device-view" class="stack">
+          <dl id="device-facts" class="facts"></dl>
+          <details id="device-control">
+            <summary data-t="control"></summary>
+            <div class="pair">
+              <button id="device-on" type="button" class="quiet" data-t="turnOn"></button>
+              <button id="device-off" type="button" class="quiet" data-t="turnOff"></button>
+            </div>
+          </details>
+          <button id="device-remove" type="button" class="danger" data-t="removeDevice"></button>
+          <button type="button" class="quiet" data-close data-t="close"></button>
+        </div>
+        <form id="remove-form" class="stack" hidden>
+          <p data-t="removeQuestion"></p>
+          <label class="check"><input id="remove-force" type="checkbox" /><span data-t="removeForce"></span></label>
+          <button type="submit" class="danger" data-t="remove"></button>
+          <button id="remove-cancel" type="button" class="quiet" data-t="cancel"></button>
         </form>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Short Addr</th>
-                <th>Health</th>
-                <th>Power</th>
-                <th>Reporting</th>
-                <th>Telemetry</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody id="devices-body">
-              <tr>
-                <td colspan="6">Loading...</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section class="card" aria-labelledby="config-title">
-        <h2 id="config-title">Config</h2>
-        <form id="config-form">
-          <div class="form-grid">
-            <label>
-              Command Timeout (ms)
-              <input id="config-timeout" name="command_timeout_ms" type="number" min="1" step="1" required />
-            </label>
-            <label>
-              Max Command Retries
-              <input id="config-retries" name="max_command_retries" type="number" min="0" max="5" step="1" required />
-            </label>
-          </div>
-          <div class="actions">
-            <button type="submit">Save Config</button>
-          </div>
-        </form>
-        <div class="grid-2">
-          <div>
-            <span class="label">Last Command Status:</span>
-            <strong id="config-last-status">-</strong>
-          </div>
-          <div>
-            <span class="label">Revision:</span>
-            <strong id="config-revision">-</strong>
-          </div>
-        </div>
-      </section>
-
-      <section class="card" aria-labelledby="ota-title">
-        <h2 id="ota-title">OTA</h2>
-        <div class="grid-2">
-          <div>
-            <span class="label">Current Version:</span>
-            <strong id="ota-current-version">-</strong>
-          </div>
-          <div>
-            <span class="label">Target Version:</span>
-            <strong id="ota-target-version">-</strong>
-          </div>
-          <div>
-            <span class="label">Stage:</span>
-            <strong id="ota-stage">-</strong>
-          </div>
-          <div>
-            <span class="label">Progress:</span>
-            <strong id="ota-progress">-</strong>
-          </div>
-          <div>
-            <span class="label">Last Error:</span>
-            <strong id="ota-last-error">-</strong>
-          </div>
-          <div>
-            <span class="label">Active Request:</span>
-            <strong id="ota-request-id">-</strong>
-          </div>
-        </div>
-        <form id="ota-form">
-          <div class="form-grid">
-            <label>
-              Signed update manifest (ota-manifest.json)
-              <input id="ota-manifest" type="file" accept=".json,application/json" required />
-            </label>
-          </div>
-          <div class="actions">
-            <button id="ota-submit-btn" type="submit">Start OTA</button>
-          </div>
-        </form>
-      </section>
-
-      <section class="card" aria-labelledby="status-title">
-        <h2 id="status-title">Status</h2>
-        <p id="status-line" class="status-line">Ready</p>
-        <p id="debug-line" class="status-line">boot</p>
-        <div id="remove-confirm-box" class="confirm-box" hidden>
-          <p id="remove-confirm-text" class="confirm-text">Confirm action</p>
-          <label id="remove-force-row" class="inline-checkbox">
-            <input id="remove-force-checkbox" type="checkbox" />
-            Force remove if leave indication does not arrive
-          </label>
-          <div class="actions">
-            <button id="remove-confirm-btn" type="button">Confirm</button>
-            <button id="remove-cancel-btn" type="button" class="secondary">Cancel</button>
-          </div>
-        </div>
-      </section>
-    </main>
+      </dialog>
+    </div>
     <script src="app.js?v=__ASSET_VERSION__"></script>
   </body>
 </html>
