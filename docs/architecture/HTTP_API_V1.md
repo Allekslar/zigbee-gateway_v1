@@ -56,7 +56,10 @@ route additionally has an operational runbook in
 status/error matrix (Section 3.2), which is where their `401
 unauthenticated` / `403 physical_presence_required` / `409
 provisioning_not_active` / `429 rate_limited` / `503 capability_unavailable` tokens resolve to
-HTTP statuses.
+HTTP statuses. While no administrator exists, `401` answers of the wrapped routes
+also carry `X-Setup: open` or `X-Setup: expired`. Both Wi-Fi connect routes answer
+`400` when `password` is present but is not a string of at most 64 bytes; leave it
+out or send `""` for an open network.
 
 The
 legacy read-alias/`410`-legacy-mutation contract (plan #7/#8) and the

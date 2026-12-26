@@ -10,18 +10,92 @@
   </head>
   <body>
     <div id="toast-message" class="toast-message" aria-live="polite" hidden></div>
-    <div id="login-gate" class="login-gate" hidden>
-      <form id="login-form" class="login-card" autocomplete="off">
-        <h1>Zigbee Gateway</h1>
-        <p id="login-message" class="login-message">Sign in to continue.</p>
-        <p id="address-warning" class="address-warning" hidden>
-          At this address you can only view data. To change settings, control devices or sign out, open
+    <!-- Sign-in and first-time setup. Texts come from TEXTS in app.js. -->
+    <div id="login-gate" class="gate" hidden>
+      <div class="gate-box">
+        <div class="gate-top">
+          <strong>Zigbee Gateway</strong>
+          <div class="lang" role="group" aria-label="Мова / Language">
+            <button type="button" data-lang="uk" lang="uk">Українська</button>
+            <button type="button" data-lang="en" lang="en">English</button>
+          </div>
+        </div>
+        <h1 id="gate-title" tabindex="-1"></h1>
+        <p id="login-message" class="gate-message" role="status"></p>
+        <p id="address-warning" class="gate-note" hidden>
+          <span data-t="addressWarning"></span>
           <a id="address-link"></a>
         </p>
-        <label for="login-password">Administrator password</label>
-        <input id="login-password" type="password" autocomplete="current-password" required />
-        <button id="login-submit" type="submit">Sign in</button>
-      </form>
+
+        <form id="login-form" class="gate-card" hidden>
+          <label for="login-password" data-t="adminPassword"></label>
+          <input id="login-password" type="password" autocomplete="current-password" required />
+          <button id="login-submit" type="submit" data-t="signIn"></button>
+        </form>
+
+        <form id="setup-form" class="gate-card" novalidate hidden>
+          <p id="setup-code-ok" class="gate-ok" data-t="codeFromLabel" hidden></p>
+          <div id="setup-code-row" class="field">
+            <label for="setup-code" data-t="deviceCode"></label>
+            <input id="setup-code" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" />
+            <small data-t="deviceCodeHint"></small>
+          </div>
+          <div class="field">
+            <label for="setup-password" data-t="newPassword"></label>
+            <input id="setup-password" type="password" autocomplete="new-password" aria-describedby="setup-password-hint" />
+            <small id="setup-password-hint" data-t="newPasswordHint"></small>
+          </div>
+          <div class="field">
+            <label for="setup-repeat" data-t="repeatPassword"></label>
+            <input id="setup-repeat" type="password" autocomplete="new-password" />
+          </div>
+          <label class="check"><input id="setup-show" type="checkbox" /><span data-t="showPassword"></span></label>
+          <button id="setup-submit" type="submit" data-t="createPassword"></button>
+        </form>
+
+        <div id="setup-press" class="gate-card" hidden>
+          <svg class="board" viewBox="0 0 208 112" aria-hidden="true">
+            <rect class="board-pcb" x="14" y="12" width="190" height="88" rx="10" />
+            <rect class="board-chip" x="118" y="28" width="68" height="56" rx="5" />
+            <rect class="board-usb" x="2" y="38" width="30" height="36" rx="5" />
+            <circle class="board-pulse" cx="74" cy="56" r="22" />
+            <circle class="board-ring" cx="74" cy="56" r="22" />
+            <circle class="board-key" cx="74" cy="56" r="12" />
+          </svg>
+          <button id="setup-cancel" type="button" class="quiet" data-t="back"></button>
+        </div>
+
+        <div id="setup-expired" class="gate-card" hidden>
+          <button id="setup-recheck" type="button" data-t="checkAgain"></button>
+        </div>
+
+        <form id="setup-wifi" class="gate-card" novalidate hidden>
+          <fieldset>
+            <legend data-t="network"></legend>
+            <div id="setup-networks" class="networks"></div>
+          </fieldset>
+          <button id="setup-rescan" type="button" class="quiet" data-t="searchAgain"></button>
+          <div id="setup-ssid-row" class="field" hidden>
+            <label for="setup-ssid" data-t="networkName"></label>
+            <input id="setup-ssid" type="text" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false" />
+          </div>
+          <div id="setup-wifi-password-row" class="field">
+            <label for="setup-wifi-password" data-t="wifiPassword"></label>
+            <input id="setup-wifi-password" type="password" maxlength="64" autocomplete="off" />
+          </div>
+          <label class="check"><input id="setup-wifi-show" type="checkbox" /><span data-t="showPassword"></span></label>
+          <button id="setup-wifi-submit" type="submit" data-t="connect"></button>
+          <button id="setup-wifi-skip" type="button" class="quiet" data-t="skip"></button>
+        </form>
+
+        <div id="setup-done" class="gate-card" hidden>
+          <ol>
+            <li data-t="doneStepWifi"></li>
+            <li><span data-t="doneStepOpen"></span> <a id="setup-open"></a></li>
+          </ol>
+          <button id="setup-done-back" type="button" class="quiet" data-t="chooseNetwork"></button>
+        </div>
+      </div>
     </div>
     <main class="page" id="app-root" hidden>
       <header class="page-header">

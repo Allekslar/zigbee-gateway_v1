@@ -27,6 +27,8 @@ namespace web_ui {
 namespace {
 
 constexpr const char* kTag = LOG_TAG_WEB_NETWORK;
+// 32 name bytes, each at most six characters long once escaped.
+constexpr std::size_t kEscapedSsidBytes = 200U;
 
 const char* operation_to_string(service::NetworkOperationType operation) {
     using Op = service::NetworkOperationType;
@@ -172,7 +174,7 @@ esp_err_t send_network_result(httpd_req_t* req, const service::NetworkResult& re
         const std::size_t found_count = result.scan_count;
         (void)httpd_resp_set_type(req, "application/json");
 
-        char chunk[224]{};
+        char chunk[kEscapedSsidBytes + 64U]{};
         int written = std::snprintf(
             chunk,
             sizeof(chunk),
@@ -186,7 +188,7 @@ esp_err_t send_network_result(httpd_req_t* req, const service::NetworkResult& re
         }
 
         for (std::size_t i = 0; i < found_count; ++i) {
-            char escaped_ssid[96]{};
+            char escaped_ssid[kEscapedSsidBytes]{};
             if (!escape_json_string(result.scan_records[i].ssid, escaped_ssid, sizeof(escaped_ssid))) {
                 return ESP_FAIL;
             }
@@ -214,12 +216,12 @@ esp_err_t send_network_result(httpd_req_t* req, const service::NetworkResult& re
     }
 
     if (result.operation == service::NetworkOperationType::kConnect) {
-        char escaped_ssid[96]{};
+        char escaped_ssid[kEscapedSsidBytes]{};
         if (!escape_json_string(result.ssid, escaped_ssid, sizeof(escaped_ssid))) {
             return ESP_FAIL;
         }
 
-        char response[224]{};
+        char response[kEscapedSsidBytes + 128U]{};
         const int written = std::snprintf(
             response,
             sizeof(response),
@@ -234,12 +236,12 @@ esp_err_t send_network_result(httpd_req_t* req, const service::NetworkResult& re
     }
 
     if (result.operation == service::NetworkOperationType::kCredentialsStatus) {
-        char escaped_ssid[96]{};
+        char escaped_ssid[kEscapedSsidBytes]{};
         if (result.saved && !escape_json_string(result.ssid, escaped_ssid, sizeof(escaped_ssid))) {
             return ESP_FAIL;
         }
 
-        char response[256]{};
+        char response[kEscapedSsidBytes + 128U]{};
         int written = 0;
         if (result.saved) {
             written = std::snprintf(
@@ -341,7 +343,8 @@ bool escape_json_string(const char* input, char* output, std::size_t output_capa
             continue;
         }
 
-        if (byte < 0x20U || byte >= 0x7FU) {
+        // UTF-8 bytes go out as they are: escaping each one garbles the name.
+        if (byte < 0x20U || byte == 0x7FU) {
             if (!append_escaped_hex(byte)) {
                 return false;
             }
@@ -477,7 +480,9 @@ esp_err_t network_connect_post_handler(httpd_req_t* req) {
     }
 
     char password[65]{};
-    (void)find_json_string_field(body, "password", password, sizeof(password));
+    if (!find_json_string_field(body, "password", password, sizeof(password)) && has_json_field(body, "password")) {
+        return send_json_error(req, "400 Bad Request", "invalid_password");
+    }
 
     bool save_credentials = true;
     (void)find_json_bool_field(body, "save_credentials", &save_credentials);

@@ -188,6 +188,24 @@ int main() {
         assert(g_last_response.find("capability_unavailable") != std::string::npos);
     }
 
+    // --- No administrator: the 401 says whether setup is still possible. ---
+    {
+        httpd_req_t req{};
+        req.user_ctx = session_get->user_ctx;
+        req.method = HTTP_GET;
+        clear_http_capture();
+        assert(session_get->handler(&req) == ESP_OK);
+        assert(g_last_status == "401 Unauthorized");
+        assert(find_response_header("X-Setup") != nullptr && *find_response_header("X-Setup") == "expired");
+
+        service::commissioning_window_start(
+            &commissioning_window, service::CommissioningWindowTrigger::kFirstBootPolicy, hal_time_now_ms());
+        clear_http_capture();
+        assert(session_get->handler(&req) == ESP_OK);
+        assert(find_response_header("X-Setup") != nullptr && *find_response_header("X-Setup") == "open");
+        service::commissioning_window_stop(&commissioning_window);
+    }
+
     provision_admin_credential("correct horse battery staple");
 
     // --- Malformed body: 400. ---
@@ -290,6 +308,7 @@ int main() {
         assert(g_last_status == "401 Unauthorized");
         const std::string* gateway_origin = find_response_header("X-Gateway-Origin");
         assert(gateway_origin != nullptr && *gateway_origin == context.expected_origin);
+        assert(find_response_header("X-Setup") == nullptr);  // there is an administrator
 
         // With the real session cookie -> allowed, real handler runs.
         const std::string cookie_header = "zgw_session=" + session_id_hex;
