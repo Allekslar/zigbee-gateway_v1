@@ -205,6 +205,12 @@ jobs:
       - name: Run efuse_provisioning_template.py unit tests
         run: python3 -m unittest scripts/test_efuse_provisioning_template.py -v
 
+      - name: Run make_device_label.py unit tests
+        run: |
+          python3 -m venv /tmp/label-venv
+          /tmp/label-venv/bin/pip install --quiet segno==1.6.6
+          /tmp/label-venv/bin/python -m unittest scripts/test_make_device_label.py -v
+
   reporting-regression:
     name: Reporting Regression Suite (Blocking)
     if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}

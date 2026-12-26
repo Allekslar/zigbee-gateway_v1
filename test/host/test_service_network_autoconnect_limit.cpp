@@ -11,6 +11,7 @@
 #include "effect_executor.hpp"
 #include "hal_nvs.h"
 #include "hal_wifi.h"
+#include "hal_zigbee_test.h"
 #include "service_runtime.hpp"
 
 namespace {
@@ -49,14 +50,18 @@ void test_credentials_saved_later() {
     assert(runtime.initialize_hal_adapter());
     assert(runtime.autoconnect_from_saved_credentials() ==
            service::ServiceRuntime::BootAutoconnectResult::kCredentialsMissing);
+    assert(runtime.start_provisioning_ap("setup", "password"));
+    assert(!runtime.ensure_zigbee_started());  // app_main's one-time start comes too early
     hal_wifi_simulate_connect_failure(true);
     assert(runtime.post_network_connect(100U, "Retry_AP", "password", true));
     uint32_t now_ms = 1000U;
     (void)run_for(runtime, &now_ms, 600000U);
     assert(!runtime.state().network_connected);
     hal_wifi_simulate_connect_failure(false);
-    (void)run_for(runtime, &now_ms, 61000U);
+    (void)run_for(runtime, &now_ms, 121000U);
     assert(runtime.state().network_connected);
+    (void)run_for(runtime, &now_ms, 80000U);  // the AP closes, then Zigbee starts
+    assert(runtime.zigbee_started());
 }
 
 hal_wifi_mode_t wifi_mode() {
@@ -82,8 +87,11 @@ void test_provisioning_ap_stays_open_until_connected() {
     assert(wifi_mode() == HAL_WIFI_MODE_STA);
     assert(runtime.start_provisioning_ap("setup", "password"));
 
-    // Retries go on, the AP stays.
-    assert(run_for(runtime, &now_ms, 600000U) >= 9U);
+    // Two quiet minutes for a phone to join, then rare retries; the AP stays.
+    assert(run_for(runtime, &now_ms, 119000U) == 0U);
+    assert(wifi_mode() == HAL_WIFI_MODE_AP);
+    const uint32_t retries = run_for(runtime, &now_ms, 600000U);
+    assert(retries >= 4U && retries <= 6U);
     assert(!runtime.state().network_connected);
     assert(wifi_mode() == HAL_WIFI_MODE_APSTA);
 
@@ -120,13 +128,21 @@ void test_provisioning_ap_closes_after_reconnect() {
     assert(runtime.autoconnect_from_saved_credentials() ==
            service::ServiceRuntime::BootAutoconnectResult::kConnectFailed);
     assert(runtime.start_provisioning_ap("setup", "password"));
+    // Zigbee would keep phones from joining: it waits until the AP is closed.
+    assert(!runtime.ensure_zigbee_started());
     hal_wifi_simulate_connect_failure(false);
-    (void)run_for(runtime, &now_ms, 20000U);
+    (void)run_for(runtime, &now_ms, 125000U);
     assert(runtime.state().network_connected);
     assert(wifi_mode() == HAL_WIFI_MODE_APSTA);
+    assert(!runtime.zigbee_started());
+    // The first two starts fail, e.g. for lack of memory.
+    hal_zigbee_simulate_init_failures(2U);
     (void)run_for(runtime, &now_ms, 70000U);
     assert(wifi_mode() == HAL_WIFI_MODE_STA);
     assert(runtime.state().network_connected);
+    assert(!runtime.zigbee_started());
+    (void)run_for(runtime, &now_ms, 20000U);
+    assert(runtime.zigbee_started());
 }
 
 }  // namespace

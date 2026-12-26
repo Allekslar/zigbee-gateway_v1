@@ -62,6 +62,7 @@ void hal_zigbee_simulate_reporting_config_result(
     hal_zigbee_result_t result);
 void hal_zigbee_simulate_network_formed(bool formed);
 void hal_zigbee_simulate_start_network_formation_status_once(hal_zigbee_status_t status);
+void hal_zigbee_simulate_init_failures(unsigned count);
 
 void hal_zigbee_test_apply_permit_join_status(uint8_t duration_seconds);
 

@@ -5,6 +5,7 @@
 
 #include <cstring>
 
+#include "admin_verifier.hpp"
 #include "base32.hpp"
 #include "hal_random.h"
 #include "security_bounds.hpp"
@@ -74,6 +75,24 @@ bool generate_provisioning_passphrase(char* out, uint32_t out_capacity) noexcept
     }
 
     return common::base32_encode(random_bytes, sizeof(random_bytes), out, out_capacity);
+}
+
+bool derive_provisioning_passphrase(
+    const ProvisioningSecret& secret, char* out, uint32_t out_capacity) noexcept {
+    // Exactly kAdminVerifierSaltBytes characters, no terminator.
+    constexpr uint8_t kLabel[kAdminVerifierSaltBytes] = {
+        'z', 'g', 'w', '-', 's', 'e', 't', 'u', 'p', '-', 'a', 'p', '-', 'p', 'w', '1'};
+
+    if (out == nullptr || out_capacity < SecurityBounds::kProvisioningPassphraseBase32Chars + 1U ||
+        secret.len < kProvisioningPassphraseMinSecretBytes || secret.len > kProvisioningSecretMaxBytes) {
+        return false;
+    }
+
+    uint8_t derived[kProvisioningPassphraseRandomBytes]{};
+    if (!derive_subkey_sha256(secret.bytes, secret.len, kLabel, derived, sizeof(derived))) {
+        return false;
+    }
+    return common::base32_encode(derived, sizeof(derived), out, out_capacity);
 }
 
 bool generate_random_secret_hex(uint32_t byte_len, char* out, uint32_t out_capacity) noexcept {

@@ -24,6 +24,7 @@ void hal_zigbee_notify_device_left_with_identity(uint16_t short_addr, const uint
 #ifndef ESP_PLATFORM
 static bool s_mock_network_formed = true;
 static bool s_mock_next_formation_status_once_armed = false;
+static unsigned s_mock_init_failures = 0U;
 static hal_zigbee_status_t s_mock_next_formation_status_once = HAL_ZIGBEE_STATUS_OK;
 #endif
 
@@ -1062,6 +1063,11 @@ hal_zigbee_status_t hal_zigbee_init(void) {
     ESP_LOGE(kTag, "Real Zigbee target adapter is not linked (hal_zigbee_init)");
     return HAL_ZIGBEE_STATUS_NOT_LINKED;
 #endif
+#else
+    if (s_mock_init_failures > 0U) {
+        --s_mock_init_failures;
+        return HAL_ZIGBEE_STATUS_ERR;
+    }
 #endif
     return HAL_ZIGBEE_STATUS_OK;
 }
@@ -2130,6 +2136,14 @@ void hal_zigbee_simulate_network_formed(bool formed) {
     s_mock_network_formed = formed;
 #else
     (void)formed;
+#endif
+}
+
+void hal_zigbee_simulate_init_failures(unsigned count) {
+#ifndef ESP_PLATFORM
+    s_mock_init_failures = count;
+#else
+    (void)count;
 #endif
 }
 

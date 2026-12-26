@@ -15,16 +15,12 @@ namespace service {
 //
 // This is a distinct secret from the Wi-Fi provisioning-AP passphrase
 // (provisioning_secrets.hpp's generate_provisioning_passphrase(), plan
-// #4) -- that one authenticates joining the AP itself and is
-// regenerated fresh every boot; this one is the per-device manufacturing
+// #4) -- that one authenticates joining the AP itself and, in production,
+// is derived from this secret; this one is the per-device manufacturing
 // proof-of-possession material plan #2 names, sourced from S5's
 // manufacturing_provisioning_get/set_proof_of_possession()
-// (tls_provisioning_storage_port.hpp) in production. Nothing in this
-// repository consumes provisioning_secret_provider_get() yet -- the
-// actual enrollment/PASE-style consumer that would use this material is
-// a later S6 sub-slice, matching the established "port defined ahead of
-// its full pipeline" discipline (see tls_provisioning_storage_port.hpp's
-// own top-of-file comment for the same pattern in S5).
+// (tls_provisioning_storage_port.hpp) in production. Read by the
+// web server (enrollment, factory reset) and by app_main (setup AP passphrase).
 //
 // Adapter selection is via CONFIG_ZGW_PRODUCTION_PROFILE (main/
 // Kconfig.projbuild), not CONFIG_ZGW_PRODUCTION_BUILD -- the latter is a

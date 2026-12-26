@@ -35,7 +35,7 @@ constexpr int kCalibrationMaxAttempts = 6;
 
 #ifdef ESP_PLATFORM
 
-void pbkdf2_hmac_sha256(
+bool pbkdf2_hmac_sha256(
     const uint8_t* password, uint32_t password_len,
     const uint8_t* salt, uint32_t salt_len,
     uint32_t iterations,
@@ -45,8 +45,8 @@ void pbkdf2_hmac_sha256(
     // espressif/idf:release-v5.5 before writing this call site; the
     // deprecated mbedtls_pkcs5_pbkdf2_hmac() takes an
     // mbedtls_md_context_t* instead and is not used here).
-    (void)mbedtls_pkcs5_pbkdf2_hmac_ext(
-        MBEDTLS_MD_SHA256, password, password_len, salt, salt_len, iterations, out_len, out);
+    return mbedtls_pkcs5_pbkdf2_hmac_ext(
+               MBEDTLS_MD_SHA256, password, password_len, salt, salt_len, iterations, out_len, out) == 0;
 }
 
 #else  // !ESP_PLATFORM
@@ -173,7 +173,7 @@ void host_hmac_sha256(
 // Single-block-output PBKDF2-HMAC-SHA256 (dklen fixed at
 // kAdminVerifierHashBytes == kSha256DigestBytes == 32, so this project
 // never needs PBKDF2's multi-block-output loop).
-void pbkdf2_hmac_sha256(
+bool pbkdf2_hmac_sha256(
     const uint8_t* password, uint32_t password_len,
     const uint8_t* salt, uint32_t salt_len,
     uint32_t iterations,
@@ -202,19 +202,30 @@ void pbkdf2_hmac_sha256(
 
     const uint32_t to_copy = out_len < kSha256DigestBytes ? out_len : kSha256DigestBytes;
     std::memcpy(out, t, to_copy);
+    return true;
 }
 
 #endif  // ESP_PLATFORM
 
-void derive_hash(
+[[nodiscard]] bool derive_hash(
     const char* password, const uint8_t salt[kAdminVerifierSaltBytes], uint32_t iterations,
     uint8_t out_hash[kAdminVerifierHashBytes]) {
-    pbkdf2_hmac_sha256(
+    return pbkdf2_hmac_sha256(
         reinterpret_cast<const uint8_t*>(password), (uint32_t)std::strlen(password),
         salt, kAdminVerifierSaltBytes, iterations, out_hash, kAdminVerifierHashBytes);
 }
 
 }  // namespace
+
+bool derive_subkey_sha256(
+    const uint8_t* key, uint32_t key_len, const uint8_t label[kAdminVerifierSaltBytes], uint8_t* out,
+    uint32_t out_len) noexcept {
+    if (key == nullptr || key_len == 0U || label == nullptr || out == nullptr || out_len == 0U ||
+        out_len > kAdminVerifierHashBytes) {
+        return false;
+    }
+    return pbkdf2_hmac_sha256(key, key_len, label, kAdminVerifierSaltBytes, 1U, out, out_len);
+}
 
 void serialize_admin_verifier_record(
     const AdminVerifierRecord& record, uint8_t out[kAdminVerifierRecordBytes]) noexcept {
@@ -245,7 +256,7 @@ bool deserialize_admin_verifier_record(
 uint32_t measure_pbkdf2_duration_ms(uint32_t iterations) noexcept {
     uint8_t dummy_hash[kAdminVerifierHashBytes];
     const uint64_t start_ms = hal_time_now_ms();
-    derive_hash(kCalibrationPassword, kCalibrationSalt, iterations, dummy_hash);
+    (void)derive_hash(kCalibrationPassword, kCalibrationSalt, iterations, dummy_hash);
     const uint64_t end_ms = hal_time_now_ms();
     return (uint32_t)(end_ms - start_ms);
 }
@@ -290,7 +301,11 @@ bool create_admin_verifier(const char* password, AdminVerifierRecord* out) noexc
 
     record.iterations = calibrate_pbkdf2_iterations(
         kAdminVerifierCalibrationTargetMinMs, kAdminVerifierCalibrationTargetMaxMs);
-    derive_hash(password, record.salt, record.iterations, record.hash);
+    // Can fail on the board; only the host implementation always succeeds.
+    // cppcheck-suppress knownConditionTrueFalse
+    if (!derive_hash(password, record.salt, record.iterations, record.hash)) {
+        return false;
+    }
 
     *out = record;
     return true;
@@ -308,8 +323,12 @@ bool verify_admin_password(const char* password, const AdminVerifierRecord& reco
         return false;
     }
 
-    uint8_t candidate_hash[kAdminVerifierHashBytes];
-    derive_hash(password, record.salt, record.iterations, candidate_hash);
+    uint8_t candidate_hash[kAdminVerifierHashBytes]{};
+    // Can fail on the board; only the host implementation always succeeds.
+    // cppcheck-suppress knownConditionTrueFalse
+    if (!derive_hash(password, record.salt, record.iterations, candidate_hash)) {
+        return false;
+    }
 
     // Constant-time compare -- never short-circuits on the first
     // mismatched byte (timing-attack resistance).
