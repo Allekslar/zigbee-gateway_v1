@@ -44,6 +44,14 @@ hal_nvs_status_t hal_nvs_get_blob(
 // service::secure_storage_erase() does).
 hal_nvs_status_t hal_nvs_erase_key(const char* key);
 
+// Entries (32 bytes each) that can still be written, without the page NVS
+// keeps in reserve.
+hal_nvs_status_t hal_nvs_get_free_entries(uint32_t* entries_out);
+
+#ifndef ESP_PLATFORM
+void hal_nvs_test_set_free_entries(uint32_t entries);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

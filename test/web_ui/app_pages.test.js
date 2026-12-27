@@ -15,10 +15,11 @@ const HTML = fs.readFileSync(path.join(ASSETS, "index.html"), "utf8").replace(/<
 const SCRIPT = fs.readFileSync(path.join(ASSETS, "app.js"), "utf8");
 const ORIGIN = "https://zigbee-gateway-abcdef.local";
 
+let nextDevice = 1;
 function device(shortAddr, fields) {
   return Object.assign(
     {
-      short_addr: shortAddr, online: true, power_on: false, reporting_state: "reporting_active", stale: false,
+      device_id: "00124b00" + String(nextDevice++).padStart(8, "0"), name: "", short_addr: shortAddr, online: true, power_on: false, reporting_state: "reporting_active", stale: false,
       temperature_c: null, occupancy: "unknown", contact: { state: "unknown", tamper: false, battery_low: false },
       battery: { percent: null, voltage_mv: null }, lqi: null, rssi: null, force_remove_armed: false,
       manufacturer: "", model: "",
@@ -250,6 +251,60 @@ test("removing asks first, and forces it for a device that cannot answer", async
   assert(!page.$("device-dialog").open);
   await page.until(() => !page.tile("0xC602"), "tile gone");
   assert.strictEqual(page.summary(), "All devices are connected | ");
+});
+
+test("a name replaces the kind and the address, and an empty one brings them back", async (t) => {
+  const page = await open(t);
+  const lamp = page.gateway.devices[0];
+  const names = () => page.gateway.calls.filter((call) => call === "POST /api/devices/name").length;
+  page.tile("0x4A1F").querySelector(".tile-open").click();
+  assert(page.$("name-form").hidden);
+  page.$("device-rename").click();
+  assert(page.$("device-view").hidden && !page.$("name-form").hidden && page.$("device-name").value === "");
+  page.$("name-cancel").click();
+  assert(!page.$("device-view").hidden && names() === 0);
+
+  // A poll must not overwrite the text being typed.
+  const name = 'Лампа "<b>біля</b>" дзеркала';
+  page.$("device-rename").click();
+  page.$("device-name").value = "  " + name + " ";
+  page.poll();
+  await page.settle();
+  assert(!page.$("name-form").hidden && page.$("device-name").value.includes(name));
+
+  page.gateway.status["/api/devices/name"] = [400, { error: "name_too_long" }];
+  page.submit("name-form");
+  await page.until(() => /Could not save: the name is too long/.test(page.$("name-note").textContent), "refused");
+  assert(!page.$("name-form").hidden && page.tile("0x4A1F"));
+
+  page.gateway.status = {};
+  page.submit("name-form");
+  await page.until(() => page.toast() === "Saved.", "saved");
+  assert.deepStrictEqual(page.gateway.bodies["/api/devices/name"], { device_id: lamp.device_id, name });
+  lamp.name = name;
+  lamp.short_addr = 0x1234; // it joined again: the same device, a new address
+  page.poll();
+  await page.settle();
+  assert(page.$("device-dialog").open && !page.$("device-view").hidden);
+  assert.strictEqual(page.$("device-title").textContent, name);
+  assert.match(page.$("device-facts").textContent, /0x1234/);
+  assert.strictEqual(page.tiles()[0].querySelector(".tile-name").textContent, name);
+  assert.strictEqual(page.tiles()[0].querySelector(".switch").getAttribute("aria-label"), name);
+  assert(!page.document.querySelector(".tile-name b"));
+
+  page.$("device-rename").click();
+  assert.strictEqual(page.$("device-name").value, name);
+  page.$("device-name").value = " ";
+  lamp.name = "";
+  page.submit("name-form");
+  await page.until(() => page.tile("Switch, 0x1234"), "back to the kind and address");
+});
+
+test("a named device is named in the status line", async (t) => {
+  const devices = home();
+  devices[3].name = "Балкон";
+  const page = await open(t, { gateway: { devices } });
+  assert.strictEqual(page.summary(), "One device is not responding | Балкон. The other 3 are connected.");
 });
 
 test("a gateway that stops answering is named, and the last data stay", async (t) => {

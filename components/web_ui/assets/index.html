@@ -267,9 +267,20 @@
               <button id="device-off" type="button" class="quiet" data-t="turnOff"></button>
             </div>
           </details>
+          <button id="device-rename" type="button" class="quiet" data-t="changeName"></button>
           <button id="device-remove" type="button" class="danger" data-t="removeDevice"></button>
           <button type="button" class="quiet" data-close data-t="close"></button>
         </div>
+        <form id="name-form" class="stack" autocomplete="off" hidden>
+          <div class="field">
+            <label for="device-name" data-t="deviceNameLabel"></label>
+            <input id="device-name" type="text" maxlength="32" enterkeyhint="done" aria-describedby="device-name-help" />
+            <small id="device-name-help" data-t="deviceNameHelp"></small>
+          </div>
+          <p id="name-note" class="form-note" role="status"></p>
+          <button type="submit" data-t="save"></button>
+          <button id="name-cancel" type="button" class="quiet" data-t="cancel"></button>
+        </form>
         <form id="remove-form" class="stack" hidden>
           <p data-t="removeQuestion"></p>
           <label class="check"><input id="remove-force" type="checkbox" /><span data-t="removeForce"></span></label>

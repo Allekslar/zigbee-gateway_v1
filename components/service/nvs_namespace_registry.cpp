@@ -200,17 +200,19 @@ const std::array<NvsNamespaceEntry, kNvsNamespaceCount> kRegistry = {{
         NvsNamespaceId::kCoreDeviceState,
         "zigbee_gateway",
         "Core device/network state snapshot (dual-slot durable store, plus a legacy single-slot key) -- "
-        "persisted_state_store.cpp/state_persistence_coordinator.cpp. FD-21 "
-        "'device/descriptor/reporting state'.",
+        "persisted_state_store.cpp/state_persistence_coordinator.cpp, and the names people give their "
+        "devices -- device_name_store.cpp. FD-21 'device/descriptor/reporting state'.",
         NvsResetClassification::kEraseOnFactoryReset,
         /*encryption_required=*/false,
         /*implemented_today=*/true,
-        make_key_patterns<3>({
+        make_key_patterns<5>({
             {"dstate_a", false},
             {"dstate_b", false},
             {"core_state_v1", false},  // legacy single-slot key, read during migration only
+            {"dname_use", false},      // which name slots are used; without it no name is read
+            {"dname_n", true},         // one name per slot: dname_n00..dname_n63
         }),
-        3,
+        5,
     },
     {
         NvsNamespaceId::kOperationJournalDiagnostics,

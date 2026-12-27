@@ -144,6 +144,8 @@ bool ZigbeeLifecycleCoordinator::handle_remove_device(
     result->force_remove = request.force_remove;
     result->force_remove_timeout_ms = request.force_remove_timeout_ms;
 
+    // Resolved before the request goes out: a quick answer takes the address away.
+    const core::DeviceId device_id = runtime.resolve_device_id_for_short_addr(request.device_short_addr);
     const bool zigbee_ready = runtime.ensure_zigbee_started();
     if (!zigbee_ready && !request.force_remove) {
         result->status = NetworkOperationStatus::kHalFailed;
@@ -166,6 +168,8 @@ bool ZigbeeLifecycleCoordinator::handle_remove_device(
         }
     }
 
+    // Only now: a refused removal must not cost the device its name.
+    runtime.device_name_store_.expect_removal(device_id);
     result->device_short_addr = request.device_short_addr;
     return true;
 }
@@ -181,9 +185,12 @@ std::size_t ZigbeeLifecycleCoordinator::process_force_remove_timeouts(
         const uint16_t short_addr = expired_short_addrs[i];
         core::CoreEvent fallback_event{};
         fallback_event.type = core::CoreEventType::kDeviceLeft;
+        // Without the identity the reducer would not find the device.
+        fallback_event.device_id = runtime.resolve_device_id_for_short_addr(short_addr);
         fallback_event.device_short_addr = short_addr;
         if (runtime.push_event(fallback_event)) {
             ++queued;
+            (void)runtime.device_locator_registry().mark_offline(fallback_event.device_id);
             ZLC_LOGI(
                 "Force-remove timeout reached, posted fallback kDeviceLeft short_addr=0x%04x",
                 static_cast<unsigned>(short_addr));

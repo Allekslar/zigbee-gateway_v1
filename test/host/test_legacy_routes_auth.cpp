@@ -100,7 +100,7 @@ int main() {
     assert(web_ui::register_config_routes(server, &context));
     assert(web_ui::register_ota_routes(server, &context));
     assert(web_ui::register_rcp_routes(server, &context));
-    assert(g_routes.size() == 19U);
+    assert(g_routes.size() == 20U);
 
     for (const httpd_uri_t& route : g_routes) {
         g_last_status.clear();

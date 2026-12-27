@@ -662,6 +662,36 @@ ServiceRuntimeApi::DeviceIdResolveStatus ServiceRuntime::resolve_short_addr_for_
     return DeviceIdResolveStatus::kResolved;
 }
 
+DeviceNameResult ServiceRuntime::set_device_name(const char* device_id_hex, const char* name) noexcept {
+    core::DeviceId device_id{};
+    if (device_id_hex == nullptr || !core::DeviceId::parse(device_id_hex, std::strlen(device_id_hex), &device_id)) {
+        return DeviceNameResult::kUnknownDevice;
+    }
+    core::CoreRegistry::SnapshotRef snapshot{};
+    if (!registry_->pin_current(&snapshot) || !snapshot.valid()) {
+        return DeviceNameResult::kStorageFailed;
+    }
+    const bool device_known = std::any_of(
+        snapshot.state->devices.begin(), snapshot.state->devices.end(),
+        [&device_id](const core::CoreDeviceRecord& device) { return device.device_id == device_id; });
+    const DeviceNameResult result = device_known && device_id.valid()
+                                        ? device_name_store_.set(device_id, name, *snapshot.state)
+                                        : DeviceNameResult::kUnknownDevice;
+    registry_->release_snapshot(&snapshot);
+    return result;
+}
+
+bool ServiceRuntime::get_device_name(const char* device_id_hex, char* out, std::size_t out_capacity) const noexcept {
+    if (out == nullptr || out_capacity == 0U) {
+        return false;
+    }
+    out[0] = '\0';
+    core::DeviceId device_id{};
+    return device_id_hex != nullptr &&
+           core::DeviceId::parse(device_id_hex, std::strlen(device_id_hex), &device_id) &&
+           device_name_store_.get(device_id, out, out_capacity);
+}
+
 bool ServiceRuntime::post_zigbee_interview_result(
     uint32_t correlation_id,
     uint16_t short_addr,
@@ -1283,6 +1313,8 @@ bool ServiceRuntime::initialize_hal_adapter() noexcept {
         return false;
     }
 
+    // The runtime is a global object: its constructor runs before NVS is open.
+    device_name_store_.load();
     reload_config_bootstrap_state();
     state_persistence_coordinator_.mark_restore_pending();
     return true;
@@ -1507,26 +1539,25 @@ void ServiceRuntime::apply_managers(const core::CoreEvent& event) noexcept {
     stats_.network_refresh_requests.store(network_manager_.refresh_count(), std::memory_order_relaxed);
 
     if (event.type == core::CoreEventType::kDeviceLeft) {
-        handle_matter_endpoint_removal_on_device_left(event);
+        // The incoming event's device_id may be unresolved if the HAL could not
+        // supply an IEEE address for this leave notification; fall back to the
+        // locator registry, which the leave path (hal_event_adapter.cpp) marks
+        // offline but does not unmap, before core_reduce (called after
+        // apply_managers) wipes the CoreDeviceRecord entirely.
+        const core::DeviceId leaving_device_id =
+            event.device_id.valid() ? event.device_id : resolve_device_id_for_short_addr(event.device_short_addr);
+        if (leaving_device_id.valid()) {
+            handle_matter_endpoint_removal_on_device_left(leaving_device_id);
+            device_name_store_.on_device_left(leaving_device_id);
+        }
+    } else if (event.type == core::CoreEventType::kDeviceJoined) {
+        device_name_store_.on_device_joined(event.device_id);
     }
 
     event_bus_.publish(event);
 }
 
-void ServiceRuntime::handle_matter_endpoint_removal_on_device_left(const core::CoreEvent& event) noexcept {
-    // The incoming event's device_id may be unresolved if the HAL could not
-    // supply an IEEE address for this leave notification; fall back to the
-    // locator registry, which the leave path (hal_event_adapter.cpp) marks
-    // offline but does not unmap, before core_reduce (called after
-    // apply_managers) wipes the CoreDeviceRecord entirely.
-    core::DeviceId leaving_device_id = event.device_id;
-    if (!leaving_device_id.valid()) {
-        leaving_device_id = resolve_device_id_for_short_addr(event.device_short_addr);
-    }
-    if (!leaving_device_id.valid()) {
-        return;
-    }
-
+void ServiceRuntime::handle_matter_endpoint_removal_on_device_left(const core::DeviceId& leaving_device_id) noexcept {
     uint8_t endpoint = 0U;
     if (!matter_endpoint_registry_.mark_pending_removal(leaving_device_id, &endpoint)) {
         return;  // No Matter endpoint was ever allocated for this device.
