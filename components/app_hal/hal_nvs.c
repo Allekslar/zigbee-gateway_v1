@@ -43,7 +43,7 @@ typedef struct {
 } host_blob_entry_t;
 
 static host_u32_entry_t s_u32_entries[16];
-static host_str_entry_t s_str_entries[16];
+static host_str_entry_t s_str_entries[80];
 static host_blob_entry_t s_blob_entries[8];
 static bool s_host_storage_initialized = false;
 
@@ -484,4 +484,30 @@ hal_nvs_status_t hal_nvs_erase_key(const char* key) {
 
     return found ? HAL_NVS_STATUS_OK : HAL_NVS_STATUS_NOT_FOUND;
 #endif
+}
+
+#ifndef ESP_PLATFORM
+static uint32_t s_host_free_entries = 630U;
+
+void hal_nvs_test_set_free_entries(uint32_t entries) {
+    s_host_free_entries = entries;
+}
+#endif
+
+hal_nvs_status_t hal_nvs_get_free_entries(uint32_t* entries_out) {
+    if (entries_out == 0) {
+        return HAL_NVS_STATUS_INVALID_ARG;
+    }
+#ifdef ESP_PLATFORM
+    nvs_stats_t stats = {0};
+    const esp_err_t err = nvs_get_stats(NULL, &stats);
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "get_stats failed, err=%s", esp_err_to_name(err));
+        return HAL_NVS_STATUS_ERR;
+    }
+    *entries_out = (uint32_t)stats.available_entries;
+#else
+    *entries_out = s_host_free_entries;
+#endif
+    return HAL_NVS_STATUS_OK;
 }

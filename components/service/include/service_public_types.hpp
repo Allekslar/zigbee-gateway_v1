@@ -12,6 +12,19 @@ inline constexpr std::size_t kServiceMaxDevices = 64U;
 inline constexpr uint32_t kNoCorrelationId = 0U;
 inline constexpr uint16_t kUnknownShortAddr = 0xFFFFU;
 
+// Names people give their devices (device_name_store.hpp). 64 bytes hold 32
+// letters of Cyrillic or Greek, but fewer of a script with longer encoding.
+inline constexpr std::size_t kDeviceNameMaxCharacters = 32U;
+inline constexpr std::size_t kDeviceNameMaxBytes = 64U;
+
+enum class DeviceNameResult : uint8_t {
+    kSaved = 0,
+    kUnknownDevice = 1,
+    kInvalid = 2,  // not UTF-8, or has control characters
+    kTooLong = 3,
+    kStorageFailed = 4,
+};
+
 enum class DeviceReportingState : uint8_t {
     kUnknown = 0,
     kInterviewCompleted = 1,

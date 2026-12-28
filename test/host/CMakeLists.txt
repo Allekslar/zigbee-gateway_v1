@@ -29,6 +29,7 @@ zg_apply_component_compile_policy(core_host)
 set(SERVICE_SOURCES
     ../../components/common/crc32c.cpp
     ../../components/common/gateway_id.cpp
+    ../../components/common/utf8.cpp
     ../../components/common/base32.cpp
     ../../components/service/application_command_mapper.cpp
     ../../components/service/bridge_snapshot_builder.cpp
@@ -58,6 +59,7 @@ set(SERVICE_SOURCES
     ../../components/service/persisted_state_store.cpp
     ../../components/service/zigbee_lifecycle_coordinator.cpp
     ../../components/service/device_descriptor_store.cpp
+    ../../components/service/device_name_store.cpp
     ../../components/service/device_locator_registry.cpp
     ../../components/service/matter_endpoint_registry.cpp
     ../../components/service/nvs_namespace_registry.cpp
@@ -168,6 +170,11 @@ add_executable(test_device_locator_registry test_device_locator_registry.cpp)
 target_link_libraries(test_device_locator_registry PRIVATE service_host)
 zg_apply_component_compile_policy(test_device_locator_registry)
 add_test(NAME test_device_locator_registry COMMAND test_device_locator_registry)
+
+add_executable(test_device_name_store test_device_name_store.cpp)
+target_link_libraries(test_device_name_store PRIVATE service_host)
+zg_apply_component_compile_policy(test_device_name_store)
+add_test(NAME test_device_name_store COMMAND test_device_name_store)
 
 add_executable(test_matter_endpoint_registry test_matter_endpoint_registry.cpp)
 target_link_libraries(test_matter_endpoint_registry PRIVATE service_host)

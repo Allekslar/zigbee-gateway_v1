@@ -210,6 +210,38 @@ int main() {
     assert(devices_response.find("\"lqi\":201") != std::string::npos);
     assert(devices_response.find("\"rssi\":-63") != std::string::npos);
 
+    assert(devices_response.find("{\"device_id\":\"00124b0001aa2201\",\"name\":\"\",") != std::string::npos);
+
+    const auto post_name = [&req](const std::string& body) {
+        clear_http_state();
+        g_request_body = body;
+        req.content_len = static_cast<int>(body.size());
+        assert(web_ui::device_name_post_handler(&req) == ESP_OK);
+        return g_last_status + g_last_response;
+    };
+    const std::string id_field = "{\"device_id\":\"00124b0001aa2201\",";
+    assert(post_name(id_field + "\"name\":\"Кухня \\\"1\\\" \\\\\"}") == "{\"saved\":true}");
+    clear_http_state();
+    assert(web_ui::devices_get_handler(&req) == ESP_OK);
+    assert(g_chunks.at(1).find("\"name\":\"Кухня \\\"1\\\" \\\\\",") != std::string::npos);
+    assert(post_name(id_field + "\"name\":\"a\\nb\"}").find("400 Bad Request{\"error\":\"invalid_name\"}") == 0U);
+    assert(post_name(id_field + "\"name\":\"" + std::string(33, 'a') + "\"}").find("name_too_long") != std::string::npos);
+    assert(post_name(id_field + "\"x\":1}").find("invalid_payload") != std::string::npos);
+    assert(post_name("{\"device_id\":\"00124b0001aa2202\",\"name\":\"a\"}").find("404 Not Found") == 0U);
+    assert(post_name("").find("invalid_body") != std::string::npos);
+    assert(post_name(id_field + "\"name\":\"\"}") == "{\"saved\":true}");
+
+    const auto escaped = [](const char* text, std::size_t capacity) {
+        std::string out(capacity, 'x');
+        web_ui::escape_json_text(text, &out[0], capacity);
+        return std::string(out.c_str());
+    };
+    assert(escaped("TS\"01\\\n\x7F", 64) == "TS\\\"01\\\\\\u000a\\u007f");
+    assert(escaped("a\xFFЇ\xD0", 64) == "a?Ї?");
+    assert(escaped("ab\"", 4) == "ab");   // no half of an escape
+    assert(escaped("aЇЇ", 4) == "aЇ");      // no half of a character
+    assert(escaped(nullptr, 4).empty());
+
     clear_http_state();
     req.content_len = 0;
     g_request_body.clear();
@@ -253,7 +285,7 @@ int main() {
     g_register_fail_at = 0;
     assert(web_ui::register_device_routes(reinterpret_cast<void*>(1), &route_ctx));
     const int success_registration_count = g_register_call_count;
-    assert(success_registration_count == 4);
+    assert(success_registration_count == 5);
 
     for (int fail_at = 1; fail_at <= success_registration_count; ++fail_at) {
         g_register_call_count = 0;

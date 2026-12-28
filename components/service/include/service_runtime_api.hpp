@@ -455,6 +455,12 @@ public:
     virtual DeviceIdResolveStatus resolve_short_addr_for_device_id_hex(
         const char* device_id_hex, uint16_t* out_short_addr) noexcept = 0;
 
+    // The name a person gave to a device, by its DeviceId in hex. It is not
+    // part of DevicesApiSnapshot, which is copied several times on the stack:
+    // names would add 4 KB to every copy. An empty name removes it.
+    virtual DeviceNameResult set_device_name(const char* device_id_hex, const char* name) noexcept = 0;
+    virtual bool get_device_name(const char* device_id_hex, char* out, std::size_t out_capacity) const noexcept = 0;
+
     // Canonical gateway identity (plan FD-17, S4 slice): the factory base
     // MAC, resolved once at construction and stable for the process
     // lifetime. Never derived from mutable network configuration.

@@ -29,6 +29,7 @@ zg_apply_component_compile_policy(core_integration)
 set(SERVICE_SOURCES
     ../../components/common/crc32c.cpp
     ../../components/common/gateway_id.cpp
+    ../../components/common/utf8.cpp
     ../../components/service/application_command_mapper.cpp
     ../../components/service/bridge_snapshot_builder.cpp
     ../../components/service/command_manager.cpp
@@ -56,6 +57,7 @@ set(SERVICE_SOURCES
     ../../components/service/persisted_device_state.cpp
     ../../components/service/persisted_state_store.cpp
     ../../components/service/device_descriptor_store.cpp
+    ../../components/service/device_name_store.cpp
     ../../components/service/device_locator_registry.cpp
     ../../components/service/matter_endpoint_registry.cpp
     ../../components/service/tuya_fingerprint.cpp

@@ -192,6 +192,9 @@
     turnOff: ["Вимкнути", "Turn off"],
     notConfirmed: ["{device}: пристрій не підтвердив команду.", "{device}: the device did not confirm the command."],
     powerFailed: ["{device}: команду не виконано: {reason}", "{device}: the command failed: {reason}"],
+    deviceNameLabel: ["Назва пристрою", "Device name"],
+    deviceNameHelp: ["До 32 знаків. Залиште порожньою, щоб прибрати назву.", "Up to 32 characters. Leave it empty to remove the name."],
+    changeName: ["Змінити назву", "Change the name"],
     removeDevice: ["Видалити пристрій", "Remove the device"],
     removeQuestion: ["Видалити пристрій зі шлюзу? Щоб повернути його, доведеться підключати заново.", "Remove the device from the gateway? To use it again, you will have to add it anew."],
     removeForce: ["Видалити, навіть якщо пристрій не відповість", "Remove it even if the device does not answer"],
@@ -293,6 +296,10 @@
     err_invalid_signature: ["підпис файлу неправильний", "the file's signature is wrong"],
     err_signature_required: ["файл не підписано", "the file is not signed"],
     err_downgrade_rejected: ["ця версія не новіша за встановлену", "this version is not newer than the installed one"],
+    err_invalid_name: ["у назві є недопустимі знаки", "the name has characters that are not allowed"],
+    err_name_too_long: ["назва задовга", "the name is too long"],
+    err_unknown_device: ["шлюз більше не знає цього пристрою", "the gateway no longer knows this device"],
+    err_storage_failed: ["шлюз не зміг записати дані", "the gateway could not store the data"],
     err_other_device: ["файл призначено для іншого пристрою", "the file is for a different device"],
   };
 
@@ -604,6 +611,10 @@
     on: byId("device-on"),
     off: byId("device-off"),
     remove: byId("device-remove"),
+    nameOpen: byId("device-rename"),
+    nameForm: byId("name-form"),
+    name: byId("device-name"),
+    nameNote: byId("name-note"),
     removeForm: byId("remove-form"),
     removeForce: byId("remove-force"),
   };
@@ -615,15 +626,14 @@
   let joinPollTimer = null;
   let joinSubmitInFlight = false;
   let joinKnown = null; // addresses known before the search; null: no search was started here
-  let shownDevice = null; // deviceKey() of the device in the dialog
+  let shownDevice = null; // device_id of the device in the dialog
   const pendingPower = new Map(); // short address -> { on, startedAt }
   const seenOn = new Set(); // short addresses of devices that have been on
   const tiles = new Map();
 
   const deviceList = () => (devicesData && Array.isArray(devicesData.devices) ? devicesData.devices : []);
   const hasAddress = (device) => device.short_addr !== noShortAddr;
-  const deviceKey = (device) => (hasAddress(device) ? "a" + device.short_addr : "i" + deviceList().indexOf(device));
-  const shownInDialog = () => deviceList().find((device) => deviceKey(device) === shownDevice);
+  const shownInDialog = () => deviceList().find((device) => device.device_id === shownDevice);
   const addressText = (device) =>
     hasAddress(device) ? "0x" + Number(device.short_addr).toString(16).toUpperCase().padStart(4, "0") : "";
 
@@ -651,6 +661,9 @@
   }
 
   function deviceName(device) {
+    if (device.name) {
+      return device.name;
+    }
     const address = addressText(device);
     const kind = text(deviceKind(device) + "Kind");
     return address ? kind + ", " + address : kind;
@@ -757,7 +770,7 @@
   function renderDevices() {
     const used = new Set();
     deviceList().forEach(function (device, index) {
-      const key = deviceKey(device);
+      const key = device.device_id;
       let tile = tiles.get(key);
       if (!tile) {
         tile = createTile();
@@ -900,16 +913,15 @@
   }
 
   function openDevice(device) {
-    shownDevice = deviceKey(device);
-    showRemoveForm(false);
+    shownDevice = device.device_id;
+    showDevicePart(deviceUi.view);
     deviceUi.control.open = ["switch", "other"].includes(deviceKind(device));
     renderDeviceDialog();
     deviceUi.dialog.showModal();
   }
 
-  function showRemoveForm(shown) {
-    deviceUi.removeForm.hidden = !shown;
-    deviceUi.view.hidden = shown;
+  function showDevicePart(shown) {
+    [deviceUi.view, deviceUi.nameForm, deviceUi.removeForm].forEach((part) => (part.hidden = part !== shown));
   }
 
   function renderDeviceDialog() {
@@ -918,7 +930,7 @@
     }
     const device = shownInDialog();
     if (!device) {
-      deviceUi.dialog.close(); // removed, or it has a new address
+      deviceUi.dialog.close(); // removed
       return;
     }
     const kind = deviceKind(device);
@@ -945,7 +957,7 @@
       ["model", device.model],
       ["address", addressText(device)],
     ];
-    setText(deviceUi.title, text(kind + "Kind"));
+    setText(deviceUi.title, device.name || text(kind + "Kind"));
     deviceUi.control.hidden = !hasAddress(device);
     deviceUi.remove.hidden = !hasAddress(device);
     deviceUi.on.disabled = deviceUi.off.disabled = pendingPower.has(device.short_addr);
@@ -969,6 +981,48 @@
         deviceUi.facts.append(line);
       }
     });
+  }
+
+  function openNameForm() {
+    deviceUi.name.value = shownInDialog().name || "";
+    setNote(deviceUi.nameNote, "", false);
+    showDevicePart(deviceUi.nameForm);
+    deviceUi.name.focus();
+  }
+
+  async function saveDeviceName(event) {
+    event.preventDefault();
+    const id = shownInDialog().device_id;
+    const name = deviceUi.name.value.trim();
+    const buttons = deviceUi.nameForm.querySelectorAll("button");
+    buttons.forEach((button) => (button.disabled = true));
+    setNote(deviceUi.nameNote, "", false);
+    try {
+      await requestJson("/api/devices/name", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device_id: id, name: name }),
+      });
+      const device = deviceList().find((entry) => entry.device_id === id);
+      if (device) {
+        device.name = name; // the next answer of the gateway is seconds away
+        renderDevices();
+      }
+      if (shownDevice === id) {
+        showDevicePart(deviceUi.view);
+        deviceUi.title.focus();
+      }
+      toast("saved", false);
+      loadDevices().catch(logFailure);
+    } catch (error) {
+      if (shownDevice === id) {
+        setNote(deviceUi.nameNote, "saveFailed", true, { reason: reason(error) });
+      } else {
+        toast("saveFailed", true, { reason: reason(error) }); // the dialog was closed meanwhile
+      }
+    } finally {
+      buttons.forEach((button) => (button.disabled = false));
+    }
   }
 
   async function removeDevice(event) {
@@ -1680,13 +1734,17 @@
   bind(deviceUi.remove, "click", function () {
     const device = shownInDialog();
     deviceUi.removeForce.checked = !device.online || device.stale; // it will hardly answer
-    showRemoveForm(true);
+    showDevicePart(deviceUi.removeForm);
     deviceUi.title.focus();
   });
-  bind(byId("remove-cancel"), "click", function () {
-    showRemoveForm(false);
-    deviceUi.title.focus();
+  ["remove-cancel", "name-cancel"].forEach(function (id) {
+    bind(byId(id), "click", function () {
+      showDevicePart(deviceUi.view);
+      deviceUi.title.focus();
+    });
   });
+  bind(deviceUi.nameOpen, "click", openNameForm);
+  bind(deviceUi.nameForm, "submit", saveDeviceName);
   bind(deviceUi.removeForm, "submit", removeDevice);
   document.querySelectorAll("dialog").forEach(function (dialog) {
     dialog.addEventListener("close", function () {

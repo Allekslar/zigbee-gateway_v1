@@ -33,6 +33,7 @@ idf_component_register(
         "persisted_state_store.cpp"
         "zigbee_lifecycle_coordinator.cpp"
         "device_descriptor_store.cpp"
+        "device_name_store.cpp"
         "device_locator_registry.cpp"
         "matter_endpoint_registry.cpp"
         "nvs_namespace_registry.cpp"

@@ -100,6 +100,7 @@ test/target/          - target HAL tests for ESP32-C6
 
 `GET /api/devices` returns a consistent per-device snapshot. Each device object always includes:
 
+- `device_id` (permanent IEEE address, 16 hex digits), `name` (given by the user, `""` if there is none)
 - `short_addr`, `online`, `power_on`
 - `reporting_state` (`unknown|interview_completed|binding_ready|reporting_configured|reporting_active|stale`)
 - `last_report_at`, `stale`
@@ -110,6 +111,22 @@ test/target/          - target HAL tests for ESP32-C6
 - `lqi` (`number` or `null`)
 - `rssi` (`number` or `null`)
 - `force_remove_armed`, `force_remove_ms_left`
+- `identity_status`, `manufacturer`, `model`
+
+`name`, `manufacturer` and `model` are escaped, so any text a device reports leaves the JSON valid.
+
+## `POST /api/devices/name` Contract
+
+Request: `{"device_id":"00124b0001aa2201","name":"Kitchen lamp"}`. Answer: `{"saved":true}`.
+
+- A name has up to 32 characters (64 bytes of UTF-8) and no control characters; spaces around it are dropped.
+- An empty name removes the stored one.
+- Errors: `400` `invalid_body|invalid_payload|invalid_name|name_too_long`, `404` `unknown_device`,
+  `503` `storage_failed`.
+- The name belongs to `device_id`: it survives a restart and the device joining again under a new `short_addr`.
+  It is erased when the device leaves after an accepted removal request, not when the device leaves by itself.
+  A removal that is answered by the device joining again under a new `short_addr` still erases the name.
+- A new name is refused with `storage_failed` when the settings storage is almost full.
 
 ## `POST /api/config/reporting` Contract
 

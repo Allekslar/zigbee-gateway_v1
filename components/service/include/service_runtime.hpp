@@ -14,6 +14,7 @@
 #include "core_event_bus.hpp"
 #include "core_registry.hpp"
 #include "device_descriptor_store.hpp"
+#include "device_name_store.hpp"
 #include "device_locator_registry.hpp"
 #include "device_manager.hpp"
 #include "tuya_init_coordinator.hpp"
@@ -102,6 +103,8 @@ public:
     core::DeviceId resolve_device_id_for_short_addr(uint16_t short_addr) noexcept override;
     DeviceIdResolveStatus resolve_short_addr_for_device_id_hex(
         const char* device_id_hex, uint16_t* out_short_addr) noexcept override;
+    DeviceNameResult set_device_name(const char* device_id_hex, const char* name) noexcept override;
+    bool get_device_name(const char* device_id_hex, char* out, std::size_t out_capacity) const noexcept override;
     bool post_zigbee_interview_result(
         uint32_t correlation_id,
         uint16_t short_addr,
@@ -271,7 +274,7 @@ private:
     void sync_matter_endpoint_allocations() noexcept;
     // Two-phase Matter endpoint removal (plan S4 #24), triggered from
     // apply_managers() on kDeviceLeft.
-    void handle_matter_endpoint_removal_on_device_left(const core::CoreEvent& event) noexcept;
+    void handle_matter_endpoint_removal_on_device_left(const core::DeviceId& leaving_device_id) noexcept;
 
     // CoreRegistry is owned by ServiceRuntime; managers must consume prepared
     // runtime state fragments instead of reading snapshots directly.
@@ -311,6 +314,7 @@ private:
     StatePersistenceCoordinator state_persistence_coordinator_;
     ZigbeeLifecycleCoordinator zigbee_lifecycle_coordinator_;
     DeviceDescriptorStore device_descriptor_store_{};
+    DeviceNameStore device_name_store_{};
     DeviceLocatorRegistry device_locator_registry_{};
     TuyaTranslator tuya_translator_{};
     TuyaInitCoordinator tuya_init_coordinator_{};
