@@ -85,8 +85,9 @@ int main() {
     assert(runtime.process_pending() == 1);
     assert(runtime.pending_commands() == 1);
 
+    // The state of the device, then the end of the command.
     hal_zigbee_simulate_command_result(cmd.correlation_id, HAL_ZIGBEE_RESULT_SUCCESS);
-    assert(runtime.process_pending() == 1);
+    assert(runtime.process_pending() == 2);
     assert(runtime.pending_commands() == 0);
     assert(runtime.state().last_command_status == 1);
 

@@ -76,16 +76,18 @@ int main() {
     result.type = core::CoreCommandResultType::kSuccess;
     result.completed_at_ms = 110U;
     assert(runtime.handle_command_result(result) == core::CoreError::kOk);
-    assert(runtime.process_pending() == 1U);
+    assert(runtime.process_pending() == 2U);  // the state, then the end of the command
     assert(runtime.pending_commands() == 1U);
+    assert(runtime.state().devices[0].power_on == true);
 
     core::CoreCommandResult result_2{};
     result_2.correlation_id = correlation_id_2;
     result_2.type = core::CoreCommandResultType::kSuccess;
     result_2.completed_at_ms = 111U;
     assert(runtime.handle_command_result(result_2) == core::CoreError::kOk);
-    assert(runtime.process_pending() == 1U);
+    assert(runtime.process_pending() == 2U);  // the state, then the end of the command
     assert(runtime.pending_commands() == 0U);
+    assert(runtime.state().devices[0].power_on == false);
     assert(bridge.sync_runtime_snapshot() == 0U);
     assert(bridge.drain_attribute_updates(updates, matter_bridge::kMatterMaxUpdatesPerSync) == 0U);
 

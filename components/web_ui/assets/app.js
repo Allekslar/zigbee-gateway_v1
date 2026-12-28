@@ -627,7 +627,8 @@
   let joinSubmitInFlight = false;
   let joinKnown = null; // addresses known before the search; null: no search was started here
   let shownDevice = null; // device_id of the device in the dialog
-  const pendingPower = new Map(); // short address -> { on, startedAt }
+  const pendingPower = new Map(); // short address -> { on, startedAt, sentAt, changedMind }
+  const powerSending = new Set(); // short addresses with a command being sent
   const seenOn = new Set(); // short addresses of devices that have been on
   const tiles = new Map();
 
@@ -756,7 +757,6 @@
     tile.element.classList.toggle("on", isSwitch && on && Boolean(device.online || pending));
     tile.icon.setAttribute("href", "#i-" + (isSwitch ? "power" : kind));
     tile.toggle.hidden = !isSwitch || !hasAddress(device);
-    tile.toggle.disabled = Boolean(pending);
     tile.toggle.setAttribute("aria-checked", String(on));
     tile.toggle.setAttribute("aria-label", deviceName(device));
     setText(tile.name, deviceName(device));
@@ -849,7 +849,7 @@
       devicesData = await requestJson("/api/devices", { method: "GET", timeoutMs: pollHttpTimeoutMs });
       devicesFailures = 0;
       devicesUnreadable = false;
-      settlePendingPower();
+      settlePendingPower(startedAt);
       renderDevices();
     } catch (error) {
       if (isConnectionError(error)) {
@@ -874,11 +874,15 @@
     return Math.max(8000, timeout * (retries + 1) + 3000);
   }
 
-  function settlePendingPower() {
+  // `askedAt`: when the list was requested.
+  function settlePendingPower(askedAt) {
     pendingPower.forEach(function (pending, shortAddr) {
       const device = deviceList().find((entry) => entry.short_addr === shortAddr);
       const expired = Date.now() - pending.startedAt > powerFeedbackMs();
-      if (!device || Boolean(device.power_on) === pending.on) {
+      // After a change of mind the old state may equal the new wish: do not
+      // take it for a confirmation before the gateway has the new command.
+      const current = !pending.changedMind || (pending.sentAt !== 0 && askedAt >= pending.sentAt);
+      if (!device || (current && Boolean(device.power_on) === pending.on)) {
         pendingPower.delete(shortAddr);
       } else if (expired) {
         pendingPower.delete(shortAddr);
@@ -887,29 +891,68 @@
     });
   }
 
+  // The switch stays usable while a command is on its way: the last wish wins.
+  // Commands for one device are sent one after another to keep their order.
   async function setPower(device, on) {
     const shortAddr = device.short_addr;
-    if (pendingPower.has(shortAddr)) {
+    const earlier = pendingPower.get(shortAddr);
+    if (earlier && earlier.on === on) {
       return;
     }
-    const pending = { on: on, startedAt: Date.now() };
-    pendingPower.set(shortAddr, pending);
+    pendingPower.set(shortAddr, { on: on, startedAt: Date.now(), sentAt: 0, changedMind: Boolean(earlier) });
     renderDevices();
-    try {
-      await requestJson("/api/devices/power", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ short_addr: shortAddr, power_on: on }),
-      });
-    } catch (error) {
-      if (pendingPower.get(shortAddr) === pending) {
-        pendingPower.delete(shortAddr);
-      }
-      renderDevices();
-      toast("powerFailed", true, { device: deviceName(device), reason: reason(error) });
-      return;
+    if (powerSending.has(shortAddr)) {
+      return; // the loop below sends it next
     }
-    loadDevices().catch(logFailure);
+    powerSending.add(shortAddr);
+    let sent = null;
+    try {
+      while (pendingPower.has(shortAddr) && pendingPower.get(shortAddr) !== sent) {
+        sent = pendingPower.get(shortAddr);
+        await sendPower(device, sent);
+      }
+    } finally {
+      powerSending.delete(shortAddr);
+    }
+    // A device usually confirms within a few tenths of a second.
+    [200, 600, 1200, 2000].forEach(function (delay) {
+      window.setTimeout(function () {
+        if (pendingPower.get(shortAddr) === sent && sessionActive && !wifiBusy) {
+          loadDevices().catch(logFailure);
+        }
+      }, delay);
+    });
+  }
+
+  async function sendPower(device, pending) {
+    const shortAddr = device.short_addr;
+    const wanted = () => sessionActive && pendingPower.get(shortAddr) === pending;
+    pending.startedAt = Date.now();
+    // Without an answer nobody knows whether the command arrived. Sending the
+    // same state again does no harm.
+    for (let attempt = 0; attempt < 3 && wanted(); attempt += 1) {
+      try {
+        await requestJson("/api/devices/power", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ short_addr: shortAddr, power_on: pending.on }),
+          timeoutMs: pollHttpTimeoutMs,
+        });
+        pending.startedAt = pending.sentAt = Date.now();
+        return;
+      } catch (error) {
+        if (!isConnectionError(error)) {
+          if (pendingPower.get(shortAddr) === pending) {
+            pendingPower.delete(shortAddr);
+            renderDevices();
+            toast("powerFailed", true, { device: deviceName(device), reason: reason(error) });
+          }
+          return;
+        }
+        logFailure(error);
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 500));
+    }
   }
 
   function openDevice(device) {
@@ -960,9 +1003,10 @@
     setText(deviceUi.title, device.name || text(kind + "Kind"));
     deviceUi.control.hidden = !hasAddress(device);
     deviceUi.remove.hidden = !hasAddress(device);
-    deviceUi.on.disabled = deviceUi.off.disabled = pendingPower.has(device.short_addr);
-    deviceUi.on.setAttribute("aria-pressed", String(Boolean(device.power_on)));
-    deviceUi.off.setAttribute("aria-pressed", String(!device.power_on));
+    const pending = pendingPower.get(device.short_addr);
+    const on = pending ? pending.on : Boolean(device.power_on);
+    deviceUi.on.setAttribute("aria-pressed", String(on));
+    deviceUi.off.setAttribute("aria-pressed", String(!on));
     deviceUi.remove.disabled = Boolean(device.force_remove_armed);
     const content = JSON.stringify([language, rows]);
     if (deviceUi.facts.dataset.content === content) {

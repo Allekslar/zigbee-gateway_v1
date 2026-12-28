@@ -3,6 +3,8 @@
 
 #include "command_manager.hpp"
 
+#include <algorithm>
+
 #include "service_runtime.hpp"
 
 namespace service {
@@ -120,6 +122,38 @@ void CommandManager::release_tracked_command(uint32_t correlation_id) noexcept {
     }
 }
 
+// A late repeat of an older command must not undo the newer one.
+void CommandManager::supersede_older_power_commands(const TrackedCommand& newer) noexcept {
+    for (TrackedCommand& tracked : tracked_commands_) {
+        if (tracked.in_use && tracked.command.type == core::CoreCommandType::kSetDevicePower &&
+            tracked.command.device_short_addr == newer.command.device_short_addr &&
+            static_cast<int32_t>(newer.order - tracked.order) > 0) {
+            tracked.retries_left = 0;
+            tracked.superseded = true;
+        }
+    }
+}
+
+// See resolve_command_result() for what a late answer to an older command means.
+void CommandManager::mark_older_power_outdated(const TrackedCommand& newer) noexcept {
+    for (TrackedCommand& tracked : tracked_commands_) {
+        if (tracked.in_use && tracked.command.type == core::CoreCommandType::kSetDevicePower &&
+            tracked.command.device_short_addr == newer.command.device_short_addr &&
+            static_cast<int32_t>(newer.order - tracked.order) > 0) {
+            tracked.outdated = true;
+            tracked.newest_on = newer.command.desired_power_on;
+        }
+    }
+}
+
+bool CommandManager::has_newer_power_command(const TrackedCommand& older) const noexcept {
+    return std::any_of(tracked_commands_.begin(), tracked_commands_.end(), [&older](const TrackedCommand& tracked) {
+        return tracked.in_use && tracked.command.type == core::CoreCommandType::kSetDevicePower &&
+               tracked.command.device_short_addr == older.command.device_short_addr &&
+               static_cast<int32_t>(tracked.order - older.order) > 0;
+    });
+}
+
 void CommandManager::refresh_pending_commands_cache() noexcept {
     pending_dispatcher_commands_cache_.store(
         static_cast<uint32_t>(command_dispatcher_.pending_count()),
@@ -146,6 +180,10 @@ core::CoreError CommandManager::submit_command_internal(
 
     tracked->command = command;
     tracked->retries_left = runtime.config_manager_.max_command_retries();
+    tracked->order = ++next_command_order_;
+    if (command.type == core::CoreCommandType::kSetDevicePower) {
+        supersede_older_power_commands(*tracked);
+    }
 
     if (!runtime.push_event(request_event)) {
         return core::CoreError::kNoCapacity;
@@ -164,7 +202,38 @@ core::CoreError CommandManager::resolve_command_result(
     }
     refresh_pending_commands_cache();
 
+    const TrackedCommand* tracked = find_tracked_command(result.correlation_id);
+    if (tracked != nullptr && result.type == core::CoreCommandResultType::kSuccess && tracked->outdated &&
+        !has_newer_power_command(*tracked)) {
+        // Either only the answer was late, or the device obeyed the older
+        // command last. Nobody can tell, so the newest wish is sent once more.
+        core::CoreCommand again = tracked->command;
+        again.desired_power_on = tracked->newest_on;
+        again.issued_at_ms = last_tick_ms_;
+        release_tracked_command(result.correlation_id);
+        return submit_command_internal(runtime, again);
+    }
+    if (tracked != nullptr && result.type == core::CoreCommandResultType::kSuccess &&
+        tracked->command.type == core::CoreCommandType::kSetDevicePower && !tracked->outdated) {
+        mark_older_power_outdated(*tracked);
+        // The device confirmed the command, so this is its state now.
+        core::CoreEvent state_event{};
+        state_event.type = core::CoreEventType::kAttributeReported;
+        state_event.device_id = runtime.resolve_device_id_for_short_addr(tracked->command.device_short_addr);
+        state_event.device_short_addr = tracked->command.device_short_addr;
+        state_event.cluster_id = 0x0006U;
+        state_event.attribute_id = 0x0000U;
+        state_event.value_bool = tracked->command.desired_power_on;
+        state_event.value_u32 = tracked->command.desired_power_on ? 1U : 0U;
+        if (!runtime.push_event(state_event)) {
+            (void)runtime.stats_.dropped_events.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const bool superseded = tracked != nullptr && tracked->superseded;
     release_tracked_command(result.correlation_id);
+    if (superseded && result.type != core::CoreCommandResultType::kSuccess) {
+        return core::CoreError::kOk;  // the newer command tells whether the device can be reached
+    }
 
     if (!runtime.push_event(completion_event)) {
         return core::CoreError::kNoCapacity;
@@ -207,6 +276,7 @@ bool CommandManager::drain_command_results(ServiceRuntime& runtime) noexcept {
 }
 
 std::size_t CommandManager::process_timeouts(ServiceRuntime& runtime, uint32_t now_ms) noexcept {
+    last_tick_ms_ = now_ms;
     std::array<core::CoreEvent, core::CoreCommandDispatcher::kMaxPending> timeout_events{};
     const std::size_t expired = command_dispatcher_.expire_timeouts(
         now_ms,
@@ -232,7 +302,11 @@ std::size_t CommandManager::process_timeouts(ServiceRuntime& runtime, uint32_t n
         }
 
         (void)runtime.stats_.command_timeouts.fetch_add(1, std::memory_order_relaxed);
+        const bool superseded = tracked != nullptr && tracked->superseded;
         release_tracked_command(timeout_event.correlation_id);
+        if (superseded) {
+            continue;  // the newer command tells whether the device can be reached
+        }
         if (runtime.push_event(timeout_event)) {
             ++queued;
         }

@@ -120,6 +120,16 @@ void zigbee_device_joined_cb(void* context, uint16_t short_addr, const uint8_t* 
     }
 }
 
+void zigbee_device_found_cb(void* context, uint16_t short_addr, const uint8_t* ieee_addr) noexcept {
+    if (context == nullptr) {
+        return;
+    }
+    if (static_cast<ServiceRuntime*>(context)->post_zigbee_device_found(
+            short_addr, build_device_id_from_ieee(ieee_addr))) {
+        HAL_ADAPTER_LOGI("Saved device is back short_addr=0x%04x", (unsigned)short_addr);
+    }
+}
+
 void zigbee_device_left_cb(void* context, uint16_t short_addr, const uint8_t* ieee_addr) noexcept {
     if (context == nullptr) {
         return;
@@ -344,6 +354,7 @@ bool init_hal_event_adapter(ServiceRuntime& runtime) noexcept {
 
     hal_zigbee_callbacks_t zigbee_callbacks{};
     zigbee_callbacks.on_device_joined = &zigbee_device_joined_cb;
+    zigbee_callbacks.on_device_found = &zigbee_device_found_cb;
     zigbee_callbacks.on_device_left = &zigbee_device_left_cb;
     zigbee_callbacks.on_attribute_report = &zigbee_attribute_report_cb;
     zigbee_callbacks.on_attribute_report_raw = &zigbee_attribute_report_raw_cb;

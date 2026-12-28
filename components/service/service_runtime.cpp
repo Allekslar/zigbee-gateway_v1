@@ -616,6 +616,10 @@ bool ServiceRuntime::post_zigbee_join_candidate(uint16_t short_addr, const core:
     return zigbee_lifecycle_coordinator_.handle_join_candidate(*this, short_addr, device_id, monotonic_now_ms());
 }
 
+bool ServiceRuntime::post_zigbee_device_found(uint16_t short_addr, const core::DeviceId& device_id) noexcept {
+    return zigbee_lifecycle_coordinator_.handle_device_found(*this, short_addr, device_id);
+}
+
 core::DeviceId ServiceRuntime::resolve_device_id_for_short_addr(uint16_t short_addr) noexcept {
     DeviceLocatorEntry entry{};
     if (device_locator_registry_.find_by_short_addr(short_addr, &entry)) {
@@ -1747,6 +1751,7 @@ std::size_t ServiceRuntime::tick(uint32_t now_ms) noexcept {
     last_tick_ms_.store(now_ms, std::memory_order_release);
     (void)drain_mqtt_status_update();
     process_zigbee_network_policy(now_ms);
+    zigbee_lifecycle_coordinator_.look_for_saved_devices(*this, now_ms);
     std::size_t queued = command_manager_.process_timeouts(*this, now_ms);
 
     std::array<uint16_t, core::kMaxDevices> stale_short_addrs{};

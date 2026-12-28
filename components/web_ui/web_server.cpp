@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include "esp_http_server.h"
 #include "esp_https_server.h"
 #include "esp_log.h"
@@ -97,6 +99,8 @@ constexpr const char* kTag = LOG_TAG_WEB_SERVER;
 // only here as a private literal.
 constexpr uint32_t kMaxCertOrKeyBytes = service::kTlsCertOrKeyMaxBytes;
 
+constexpr uint16_t kRequestRecvWaitSeconds = 5U;
+
 httpd_config_t build_base_httpd_config() noexcept {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.uri_match_fn = httpd_uri_match_wildcard;
@@ -150,7 +154,7 @@ httpd_config_t build_base_httpd_config() noexcept {
     // keep-alive reuse so browser-held idle sockets do not consume most
     // of the tiny ESP32-C6 budget.
     config.lru_purge_enable = true;
-    config.recv_wait_timeout = 5;
+    config.recv_wait_timeout = kRequestRecvWaitSeconds;
     config.send_wait_timeout = 15;
     // Left disabled: enabling it was tried and the device rejected every
     // call -- "httpd_sess_delete: error enabling SO_LINGER (109)" (ENOTCONN)
@@ -224,6 +228,23 @@ void physical_presence_button_poll_callback(void* arg) {
         s_consecutive_pressed_polls = 0U;
         s_armed = true;
     }
+}
+
+// The server task does the TLS handshake itself, so a client that connects and
+// stays silent stops every other client. Browsers do open such connections.
+// The handshake therefore runs with short waits; requests get the usual ones.
+// The limit is checked after each wait: a silent client costs about 3 s.
+constexpr uint16_t kHandshakeRecvWaitSeconds = 1U;
+constexpr uint32_t kHandshakeTimeoutMs = 2500U;
+
+// Called by esp_https_server after a successful handshake.
+esp_err_t restore_request_recv_wait(httpd_handle_t, int sockfd) {
+    timeval wait{};
+    wait.tv_sec = kRequestRecvWaitSeconds;
+    if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait)) != 0) {
+        ESP_LOGW(kTag, "Could not set the receive timeout of a connection");
+    }
+    return ESP_OK;
 }
 
 bool start_production_https(const common::GatewayId& gateway_id, httpd_handle_t* out_handle) noexcept {
@@ -314,6 +335,9 @@ bool start_production_https(const common::GatewayId& gateway_id, httpd_handle_t*
 
     httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
     config.httpd = build_base_httpd_config();
+    config.httpd.recv_wait_timeout = kHandshakeRecvWaitSeconds;
+    config.httpd.open_fn = &restore_request_recv_wait;
+    config.tls_handshake_timeout_ms = kHandshakeTimeoutMs;
     config.transport_mode = HTTPD_SSL_TRANSPORT_SECURE;
     config.servercert = s_cert_bytes;
     config.servercert_len = cert_len;

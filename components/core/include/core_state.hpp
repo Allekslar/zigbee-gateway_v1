@@ -66,7 +66,7 @@ struct CoreDeviceRecord {
 
 struct CoreState {
     uint32_t revision{0};
-    uint16_t device_count{0};
+    uint16_t device_count{0};  // devices kept, whether online or not
     bool network_connected{false};
     uint8_t last_command_status{0};
     std::array<CoreDeviceRecord, kMaxDevices> devices{};

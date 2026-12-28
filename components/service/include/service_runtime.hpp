@@ -94,6 +94,7 @@ public:
     OtaSubmitStatus post_ota_start(const OtaStartRequest& request) noexcept override;
     RcpUpdateSubmitStatus post_rcp_update_start(const RcpUpdateRequest& request) noexcept override;
     bool post_open_join_window(uint32_t request_id, uint16_t duration_seconds) noexcept override;
+    bool post_zigbee_device_found(uint16_t short_addr, const core::DeviceId& device_id) noexcept;
     bool post_zigbee_join_candidate(uint16_t short_addr, const core::DeviceId& device_id) noexcept;
     DeviceLocatorRegistry& device_locator_registry() noexcept { return device_locator_registry_; }
     // Looks up the DeviceId currently mapped to short_addr in the locator

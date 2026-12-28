@@ -1649,6 +1649,93 @@ hal_zigbee_status_t hal_zigbee_get_join_window_status(bool* open, uint16_t* seco
 #endif
 }
 
+static void hal_zigbee_notify_device_found(uint16_t short_addr, const uint8_t* ieee_addr) {
+    if (s_callbacks.on_device_found != 0) {
+        s_callbacks.on_device_found(s_context, short_addr, ieee_addr);
+    }
+}
+
+#if defined(ESP_PLATFORM) && HAL_ZIGBEE_HAS_ESP_ZB_SDK
+static void find_device_response_cb(
+    esp_zb_zdp_status_t zdo_status, esp_zb_zdo_ieee_addr_rsp_t* resp, void* user_ctx) {
+    (void)user_ctx;
+    if (zdo_status != ESP_ZB_ZDP_STATUS_SUCCESS || resp == NULL || !is_valid_short_addr(resp->nwk_addr) ||
+        !is_valid_ieee_addr(resp->ieee_addr)) {
+        ESP_LOGI(kTag, "A saved device did not answer, status=0x%02x", (unsigned)zdo_status);
+        return;
+    }
+    ESP_LOGI(kTag, "A saved device answered, short_addr=0x%04x", (unsigned)resp->nwk_addr);
+    upsert_known_device_identity(resp->ieee_addr, resp->nwk_addr);
+    hal_zigbee_notify_device_found(resp->nwk_addr, resp->ieee_addr);
+}
+#endif
+
+#ifndef ESP_PLATFORM
+static unsigned s_mock_find_requests = 0U;
+static uint16_t s_mock_find_short_addr = 0U;
+static uint8_t s_mock_find_ieee_addr[HAL_ZIGBEE_IEEE_ADDR_LEN];
+
+unsigned hal_zigbee_test_find_requests(uint16_t* last_short_addr_out, uint8_t* ieee_addr_out) {
+    if (last_short_addr_out != NULL) {
+        *last_short_addr_out = s_mock_find_short_addr;
+    }
+    if (ieee_addr_out != NULL) {
+        memcpy(ieee_addr_out, s_mock_find_ieee_addr, sizeof(s_mock_find_ieee_addr));
+    }
+    return s_mock_find_requests;
+}
+
+void hal_zigbee_simulate_device_found(uint16_t short_addr, const uint8_t* ieee_addr) {
+    hal_zigbee_notify_device_found(short_addr, ieee_addr);
+}
+#endif
+
+hal_zigbee_status_t hal_zigbee_find_device(const uint8_t* ieee_addr, uint16_t last_short_addr) {
+    if (ieee_addr == NULL) {
+        return HAL_ZIGBEE_STATUS_INVALID_ARG;
+    }
+#ifdef ESP_PLATFORM
+#if HAL_ZIGBEE_HAS_ESP_ZB_SDK
+    if (!s_stack_started || !esp_zb_is_started()) {
+        return HAL_ZIGBEE_STATUS_NOT_STARTED;
+    }
+    if (!esp_zb_lock_acquire(pdMS_TO_TICKS(200))) {
+        return HAL_ZIGBEE_STATUS_ERR;
+    }
+    esp_zb_ieee_addr_t ieee = {0};
+    memcpy(ieee, ieee_addr, sizeof(ieee));
+    uint16_t short_addr = resolve_short_from_ieee(ieee);
+    if (!is_valid_short_addr(short_addr)) {
+        short_addr = last_short_addr;
+    }
+    const bool valid = is_valid_short_addr(short_addr);
+    if (valid) {
+        esp_zb_zdo_ieee_addr_req_param_t request = {
+            .dst_nwk_addr = short_addr,
+            .addr_of_interest = short_addr,
+            .request_type = 0U,
+            .start_index = 0U,
+        };
+        esp_zb_zdo_ieee_addr_req(&request, find_device_response_cb, NULL);
+    }
+    esp_zb_lock_release();
+    if (!valid) {
+        return HAL_ZIGBEE_STATUS_INVALID_ARG;
+    }
+    ESP_LOGI(kTag, "Looking for a saved device, short_addr=0x%04x", (unsigned)short_addr);
+    return HAL_ZIGBEE_STATUS_OK;
+#else
+    (void)last_short_addr;
+    return HAL_ZIGBEE_STATUS_NOT_LINKED;
+#endif
+#else
+    ++s_mock_find_requests;
+    s_mock_find_short_addr = last_short_addr;
+    memcpy(s_mock_find_ieee_addr, ieee_addr, sizeof(s_mock_find_ieee_addr));
+    return HAL_ZIGBEE_STATUS_OK;
+#endif
+}
+
 bool hal_zigbee_is_network_formed(void) {
 #ifdef ESP_PLATFORM
 #if HAL_ZIGBEE_HAS_ESP_ZB_SDK
