@@ -190,7 +190,7 @@ int main() {
     result.type = core::CoreCommandResultType::kSuccess;
     result.completed_at_ms = 1000U;
     assert(runtime.handle_command_result(result) == core::CoreError::kOk);
-    assert(runtime.process_pending() == 1U);
+    assert(runtime.process_pending() == 2U);  // the state, then the end of the command
     assert(runtime.pending_commands() == 2U);
 
     core::CoreCommandResult second_result{};
@@ -198,16 +198,18 @@ int main() {
     second_result.type = core::CoreCommandResultType::kSuccess;
     second_result.completed_at_ms = 1001U;
     assert(runtime.handle_command_result(second_result) == core::CoreError::kOk);
-    assert(runtime.process_pending() == 1U);
+    assert(runtime.process_pending() == 2U);  // the state, then the end of the command
     assert(runtime.pending_commands() == 1U);
+    assert(runtime.state().devices[0].power_on == false);
 
     core::CoreCommandResult third_result{};
     third_result.correlation_id = 508U;
     third_result.type = core::CoreCommandResultType::kSuccess;
     third_result.completed_at_ms = 1002U;
     assert(runtime.handle_command_result(third_result) == core::CoreError::kOk);
-    assert(runtime.process_pending() == 1U);
+    assert(runtime.process_pending() == 2U);  // the state, then the end of the command
     assert(runtime.pending_commands() == 0U);
+    assert(runtime.state().devices[0].power_on == true);
     assert(runtime.state().last_command_status == 1U);
 
     return 0;

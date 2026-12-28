@@ -47,6 +47,9 @@ void hal_zigbee_simulate_device_left(uint16_t short_addr);
 // flow through to Core (ieee_addr: HAL_ZIGBEE_IEEE_ADDR_LEN bytes).
 void hal_zigbee_simulate_device_joined_with_identity(uint16_t short_addr, const uint8_t* ieee_addr);
 void hal_zigbee_simulate_device_left_with_identity(uint16_t short_addr, const uint8_t* ieee_addr);
+void hal_zigbee_simulate_device_found(uint16_t short_addr, const uint8_t* ieee_addr);
+// How many times hal_zigbee_find_device() was called, and for which device last.
+unsigned hal_zigbee_test_find_requests(uint16_t* last_short_addr_out, uint8_t* ieee_addr_out);
 void hal_zigbee_simulate_attribute_report(
     uint16_t short_addr,
     uint16_t cluster_id,

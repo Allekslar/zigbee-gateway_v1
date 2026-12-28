@@ -63,6 +63,8 @@ typedef struct {
     // only for the duration of the callback.
     void (*on_device_joined)(void* context, uint16_t short_addr, const uint8_t* ieee_addr);
     void (*on_device_left)(void* context, uint16_t short_addr, const uint8_t* ieee_addr);
+    // A device answered hal_zigbee_find_device(). ieee_addr is never NULL here.
+    void (*on_device_found)(void* context, uint16_t short_addr, const uint8_t* ieee_addr);
     void (*on_attribute_report)(
         void* context,
         uint16_t short_addr,
@@ -140,6 +142,11 @@ hal_zigbee_status_t hal_zigbee_start_network_formation(void);
 hal_zigbee_status_t hal_zigbee_open_network(uint16_t duration_seconds);
 hal_zigbee_status_t hal_zigbee_close_network(void);
 hal_zigbee_status_t hal_zigbee_remove_device(uint16_t short_addr);
+// Asks a device that joined earlier whether it is still there. A device that
+// never left the network sends no join signal after the gateway restarts.
+// Only an answer is reported, through on_device_found. last_short_addr is used
+// when the stack does not remember the address of ieee_addr.
+hal_zigbee_status_t hal_zigbee_find_device(const uint8_t* ieee_addr, uint16_t last_short_addr);
 hal_zigbee_status_t hal_zigbee_get_join_window_status(bool* open, uint16_t* seconds_left);
 bool hal_zigbee_is_network_formed(void);
 void hal_zigbee_poll(void);

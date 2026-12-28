@@ -285,7 +285,6 @@ CoreReduceResult core_reduce(const CoreState& prev, const CoreEvent& event) noex
                 if (!device.online) {
                     device.short_addr = event.device_short_addr;
                     device.online = true;
-                    ++out.next.device_count;
                     state_changed = true;
                     became_online = true;
                 } else if (device.short_addr != event.device_short_addr) {
@@ -321,7 +320,7 @@ CoreReduceResult core_reduce(const CoreState& prev, const CoreEvent& event) noex
             const int index = find_device_index(out.next, event.device_id, event.device_short_addr);
             if (index >= 0) {
                 CoreDeviceRecord& device = out.next.devices[static_cast<std::size_t>(index)];
-                if (device.online && out.next.device_count > 0) {
+                if (out.next.device_count > 0) {
                     --out.next.device_count;
                 }
                 device = CoreDeviceRecord{};

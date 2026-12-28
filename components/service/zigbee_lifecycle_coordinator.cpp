@@ -3,6 +3,7 @@
 
 #include "zigbee_lifecycle_coordinator.hpp"
 
+#include <algorithm>
 #include <array>
 
 #include "device_manager.hpp"
@@ -25,6 +26,12 @@ constexpr const char* kTag = LOG_TAG_SERVICE_RUNTIME;
 #else
 #define ZLC_LOGI(...) ((void)0)
 #endif
+
+// One device a second, so that the radio stays free for commands. Those that
+// do not answer are asked again after 15 s, 30 s, ... at most 10 minutes.
+constexpr uint32_t kSearchStepMs = 1000U;
+constexpr uint32_t kFirstSearchPauseMs = 15000U;
+constexpr uint32_t kLongestSearchPauseMs = 600000U;
 
 }  // namespace
 
@@ -99,6 +106,79 @@ bool ZigbeeLifecycleCoordinator::handle_join_candidate(
 
     maybe_auto_close_join_window_after_first_join(runtime, short_addr);
     return true;
+}
+
+void ZigbeeLifecycleCoordinator::look_for_saved_devices(const ServiceRuntime& runtime, uint32_t now_ms) noexcept {
+    if (!hal_zigbee_is_network_formed()) {
+        return;
+    }
+    if (!search_scheduled_) {
+        search_scheduled_ = true;
+        search_pause_ms_ = kFirstSearchPauseMs;
+        next_search_ms_ = now_ms;
+    }
+    if (static_cast<int32_t>(now_ms - next_search_ms_) < 0) {
+        return;
+    }
+
+    core::CoreRegistry::SnapshotRef snapshot{};
+    if (!runtime.registry_->pin_current(&snapshot) || !snapshot.valid()) {
+        return;
+    }
+    const auto& devices = snapshot.state->devices;
+    while (search_index_ < devices.size() &&
+           (!devices[search_index_].device_id.valid() || devices[search_index_].online)) {
+        ++search_index_;
+    }
+    core::DeviceId device_id{};
+    uint16_t last_short_addr = core::kUnknownDeviceShortAddr;
+    if (search_index_ < devices.size()) {
+        device_id = devices[search_index_].device_id;
+        last_short_addr = devices[search_index_].short_addr;
+    }
+    runtime.registry_->release_snapshot(&snapshot);
+
+    if (!device_id.valid()) {  // everyone has been asked
+        search_index_ = 0U;
+        next_search_ms_ = now_ms + search_pause_ms_;
+        search_pause_ms_ = std::min(search_pause_ms_ * 2U, kLongestSearchPauseMs);
+        return;
+    }
+    ++search_index_;
+    next_search_ms_ = now_ms + kSearchStepMs;
+    (void)hal_zigbee_find_device(device_id.bytes().data(), last_short_addr);
+}
+
+bool ZigbeeLifecycleCoordinator::handle_device_found(
+    ServiceRuntime& runtime, uint16_t short_addr, const core::DeviceId& device_id) noexcept {
+    if (!device_id.valid() || short_addr == core::kUnknownDeviceShortAddr || short_addr == 0x0000U) {
+        return false;
+    }
+    // Only a device the gateway still keeps: this is not a way to join.
+    core::CoreRegistry::SnapshotRef snapshot{};
+    if (!runtime.registry_->pin_current(&snapshot) || !snapshot.valid()) {
+        return false;
+    }
+    const bool waiting = std::any_of(
+        snapshot.state->devices.begin(), snapshot.state->devices.end(),
+        [&device_id](const core::CoreDeviceRecord& device) {
+            return device.device_id == device_id && !device.online;
+        });
+    runtime.registry_->release_snapshot(&snapshot);
+    if (!waiting) {
+        return false;
+    }
+
+    const DeviceLocatorRemapResult remapped =
+        runtime.device_locator_registry().remap(device_id, short_addr, nullptr);
+    if (remapped == DeviceLocatorRemapResult::kNoCapacity || remapped == DeviceLocatorRemapResult::kInvalidArgument) {
+        return false;
+    }
+    core::CoreEvent event{};
+    event.type = core::CoreEventType::kDeviceJoined;
+    event.device_id = device_id;
+    event.device_short_addr = short_addr;
+    return runtime.push_event(event);  // if the queue is full, the next search finds it again
 }
 
 void ZigbeeLifecycleCoordinator::maybe_auto_close_join_window_after_first_join(

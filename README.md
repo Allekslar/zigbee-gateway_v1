@@ -115,6 +115,12 @@ test/target/          - target HAL tests for ESP32-C6
 
 `name`, `manufacturer` and `model` are escaped, so any text a device reports leaves the JSON valid.
 
+After a restart a saved device has `online: false` and `short_addr: 65535` until it joins again or answers the gateway. Once its Zigbee
+network is up, the gateway asks each saved device in turn whether it is there. A device that answers is online again;
+the others are asked again after a pause that grows from 15 seconds to 10 minutes.
+A battery device that sleeps for longer than 5 seconds at a time may miss the question and stay offline until it joins
+again.
+
 ## `POST /api/devices/name` Contract
 
 Request: `{"device_id":"00124b0001aa2201","name":"Kitchen lamp"}`. Answer: `{"saved":true}`.

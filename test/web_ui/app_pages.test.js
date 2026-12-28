@@ -174,13 +174,12 @@ test("a switch turns on at once and is confirmed by the gateway", async (t) => {
   const page = await open(t);
   const tile = page.tile("0x4A1F");
   page.toggle("0x4A1F").click();
-  assert(tile.classList.contains("on") && page.toggle("0x4A1F").disabled);
+  assert(tile.classList.contains("on") && !page.toggle("0x4A1F").disabled);
   assert.match(tile.textContent, /Turning on/);
   await page.settle();
   assert.deepStrictEqual(page.gateway.bodies["/api/devices/power"], { short_addr: LAMP, power_on: true });
   page.gateway.devices[0].power_on = true;
-  page.poll();
-  await page.until(() => !page.toggle("0x4A1F").disabled, "confirmed");
+  await page.until(() => !/Turning on/.test(tile.textContent), "confirmed without waiting for the next poll");
   assert.strictEqual(page.toggle("0x4A1F").getAttribute("aria-checked"), "true");
   assert.strictEqual(page.tile("0x4A1F"), tile, "the tile is updated, not rebuilt");
 });
@@ -199,11 +198,57 @@ test("a command that fails or is never confirmed is reported and undone", async 
   page.window.Date.now = () => now() + 9000;
   page.poll();
   await page.settle();
-  assert(page.toggle("0x4A1F").disabled, "5 s with 2 retries: the gateway is still trying");
+  assert.match(page.tile("0x4A1F").textContent, /Turning on/, "5 s with 2 retries: the gateway is still trying");
   page.window.Date.now = () => now() + 19000;
   page.poll();
   await page.until(() => /did not confirm/.test(page.toast()), "no confirmation");
-  assert(!page.toggle("0x4A1F").disabled);
+  assert.doesNotMatch(page.tile("0x4A1F").textContent, /Turning on/);
+});
+
+test("a switch can be tapped again before the first command is confirmed", async (t) => {
+  const page = await open(t);
+  const sent = () => page.gateway.calls.filter((call) => call === "POST /api/devices/power").length;
+  page.toggle("0x4A1F").click();
+  page.toggle("0x4A1F").click(); // the first request has no answer yet
+  assert.match(page.tile("0x4A1F").textContent, /Turning off/);
+  assert.strictEqual(sent(), 1, "one after another, so they cannot swap");
+  await page.until(() => sent() === 2, "the second command");
+  assert.deepStrictEqual(page.gateway.bodies["/api/devices/power"], { short_addr: LAMP, power_on: false });
+  await page.until(() => !/Turning/.test(page.tile("0x4A1F").textContent), "confirmed");
+  assert.strictEqual(page.toggle("0x4A1F").getAttribute("aria-checked"), "false");
+  assert.strictEqual(sent(), 2);
+});
+
+test("a command that did not reach the gateway is sent again", async (t) => {
+  const page = await open(t);
+  const sent = () => page.gateway.calls.filter((call) => call === "POST /api/devices/power").length;
+  page.toggle("0x4A1F").click();
+  await page.until(() => sent() === 1, "the first command");
+  await page.settle();
+  page.gateway.down = true;
+  page.toggle("0x4A1F").click();
+  assert.strictEqual(sent(), 2);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  page.gateway.down = false;
+  page.poll(); // still "off": not a confirmation of a command that got lost
+  await page.until(() => sent() === 3, "the same command again");
+  assert.deepStrictEqual(page.gateway.bodies["/api/devices/power"], { short_addr: LAMP, power_on: false });
+  await page.until(() => !/Turning/.test(page.tile("0x4A1F").textContent), "confirmed");
+  assert.strictEqual(page.toggle("0x4A1F").getAttribute("aria-checked"), "false");
+});
+
+test("a lost answer to a command is not taken for a refusal", async (t) => {
+  const page = await open(t);
+  page.gateway.down = true;
+  page.toggle("0x4A1F").click();
+  await page.settle();
+  assert.match(page.tile("0x4A1F").textContent, /Turning on/);
+  assert.doesNotMatch(page.toast(), /failed/);
+  page.gateway.down = false;
+  page.gateway.devices[0].power_on = true; // the device did obey
+  page.poll();
+  await page.until(() => !/Turning/.test(page.tile("0x4A1F").textContent), "confirmed by the list");
+  assert.strictEqual(page.toggle("0x4A1F").getAttribute("aria-checked"), "true");
 });
 
 test("adding a device: countdown, the new device, the end of the search", async (t) => {
