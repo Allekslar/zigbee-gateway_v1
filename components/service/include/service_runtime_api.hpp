@@ -44,7 +44,7 @@ struct ZigbeeReadAttributeResult {
     uint8_t endpoint{0};
     uint16_t cluster_id{0};
     uint16_t attribute_id{0};
-    bool success{false};
+    ZigbeeResult result{ZigbeeResult::kFailed};
     const uint8_t* value{nullptr};
     uint8_t value_len{0};
 };

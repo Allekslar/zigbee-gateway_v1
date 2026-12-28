@@ -74,6 +74,15 @@ typedef struct {
         uint32_t value_u32);
     void (*on_attribute_report_raw)(void* context, const hal_zigbee_raw_attribute_report_t* report);
     void (*on_command_result)(void* context, uint32_t correlation_id, hal_zigbee_result_t result);
+    // Once for each endpoint found by an interview, before on_interview_result.
+    // server_clusters may be unaligned and is valid only during the callback.
+    void (*on_device_endpoint)(
+        void* context,
+        uint32_t correlation_id,
+        uint16_t short_addr,
+        uint8_t endpoint,
+        const uint16_t* server_clusters,
+        uint8_t server_cluster_count);
     void (*on_interview_result)(
         void* context,
         uint32_t correlation_id,
@@ -116,6 +125,11 @@ hal_zigbee_status_t hal_zigbee_send_tuya_dp(
     uint8_t dp_type,
     const uint8_t* dp_value,
     uint8_t dp_value_len);
+// The requests below are answered through the matching on_..._result callback,
+// unless they return an error. A device that is asleep or gone may never
+// answer: the caller has to give up by itself. One interview and one bind can
+// be under way; a new one replaces it. Reports can be asked for the state of a
+// switch, temperature, occupancy and battery only.
 hal_zigbee_status_t hal_zigbee_request_interview(uint32_t correlation_id, uint16_t short_addr);
 hal_zigbee_status_t hal_zigbee_request_bind(
     uint32_t correlation_id,

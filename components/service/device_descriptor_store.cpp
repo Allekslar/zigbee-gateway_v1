@@ -8,6 +8,7 @@
 namespace service {
 
 bool DeviceDescriptorStore::mark_pending(uint16_t short_addr) noexcept {
+    RuntimeLockGuard guard(lock_);
     DeviceDescriptorEntry* entry = find_or_allocate(short_addr);
     if (entry == nullptr) {
         return false;
@@ -22,6 +23,7 @@ bool DeviceDescriptorStore::store_manufacturer(
     uint16_t short_addr,
     const char* value,
     std::size_t len) noexcept {
+    RuntimeLockGuard guard(lock_);
     DeviceDescriptorEntry* entry = find_mutable(short_addr);
     if (entry == nullptr) {
         return false;
@@ -41,6 +43,7 @@ bool DeviceDescriptorStore::store_model(
     uint16_t short_addr,
     const char* value,
     std::size_t len) noexcept {
+    RuntimeLockGuard guard(lock_);
     DeviceDescriptorEntry* entry = find_mutable(short_addr);
     if (entry == nullptr) {
         return false;
@@ -57,6 +60,7 @@ bool DeviceDescriptorStore::store_model(
 }
 
 bool DeviceDescriptorStore::mark_failed(uint16_t short_addr) noexcept {
+    RuntimeLockGuard guard(lock_);
     DeviceDescriptorEntry* entry = find_mutable(short_addr);
     if (entry == nullptr) {
         return false;
@@ -65,14 +69,33 @@ bool DeviceDescriptorStore::mark_failed(uint16_t short_addr) noexcept {
     return true;
 }
 
-const DeviceDescriptorEntry* DeviceDescriptorStore::find(uint16_t short_addr) const noexcept {
+bool DeviceDescriptorStore::mark_tuya_cluster(uint16_t short_addr) noexcept {
+    RuntimeLockGuard guard(lock_);
+    DeviceDescriptorEntry* entry = find_or_allocate(short_addr);
+    if (entry == nullptr) {
+        return false;
+    }
+    entry->has_tuya_cluster = true;
+    return true;
+}
+
+bool DeviceDescriptorStore::find(uint16_t short_addr, DeviceDescriptorEntry* out) const noexcept {
+    if (out == nullptr) {
+        return false;
+    }
+    RuntimeLockGuard guard(lock_);
     const auto it = std::find_if(
         entries_.begin(), entries_.end(),
         [short_addr](const DeviceDescriptorEntry& entry) noexcept { return entry.short_addr == short_addr; });
-    return it == entries_.end() ? nullptr : &(*it);
+    if (it == entries_.end()) {
+        return false;
+    }
+    *out = *it;
+    return true;
 }
 
 bool DeviceDescriptorStore::remove(uint16_t short_addr) noexcept {
+    RuntimeLockGuard guard(lock_);
     const auto it = std::find_if(
         entries_.begin(), entries_.end(),
         [short_addr](const DeviceDescriptorEntry& entry) noexcept { return entry.short_addr == short_addr; });
@@ -84,6 +107,7 @@ bool DeviceDescriptorStore::remove(uint16_t short_addr) noexcept {
 }
 
 void DeviceDescriptorStore::clear() noexcept {
+    RuntimeLockGuard guard(lock_);
     std::fill(entries_.begin(), entries_.end(), DeviceDescriptorEntry{});
 }
 

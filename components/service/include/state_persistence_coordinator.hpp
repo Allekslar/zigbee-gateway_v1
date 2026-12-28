@@ -37,6 +37,11 @@ public:
     void mark_restore_pending() noexcept;
     bool consume_restore_pending() noexcept;
     void note_persist_state_requested() noexcept;
+    // For readings that change often: saved together with the next change that
+    // matters, at the latest after kReadingSaveDelayMs. Runtime task only.
+    static constexpr uint32_t kReadingSaveDelayMs = 600000U;
+    void note_reading_changed() noexcept { reading_changed_ = true; }
+    void tick(uint32_t now_ms) noexcept;
     FlushResult flush_if_needed() noexcept;
     bool persist_current_core_state() noexcept;
     bool restore_persisted_core_state() noexcept;
@@ -50,6 +55,9 @@ private:
     MigrationReport last_migration_report_{};
     std::atomic<bool> restore_core_state_pending_{false};
     std::atomic<bool> persist_core_state_pending_{false};
+    bool reading_changed_{false};
+    bool reading_timer_running_{false};
+    uint32_t reading_changed_since_ms_{0};
 };
 
 }  // namespace service

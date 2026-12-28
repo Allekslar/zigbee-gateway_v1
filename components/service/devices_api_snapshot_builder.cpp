@@ -118,11 +118,11 @@ bool DevicesApiSnapshotBuilder::build(
         api_device.force_remove_ms_left = runtime_snapshot.force_remove_ms_left[i];
         api_device.force_remove_armed = api_device.force_remove_ms_left > 0U;
 
-        const DeviceDescriptorEntry* identity = identity_store.find(device.short_addr);
-        if (identity != nullptr) {
-            api_device.identity_status = identity->status;
-            api_device.manufacturer = identity->manufacturer;
-            api_device.model = identity->model;
+        DeviceDescriptorEntry identity{};
+        if (identity_store.find(device.short_addr, &identity)) {
+            api_device.identity_status = identity.status;
+            api_device.manufacturer = identity.manufacturer;
+            api_device.model = identity.model;
         }
     }
 

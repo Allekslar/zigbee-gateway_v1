@@ -38,6 +38,7 @@ set(SERVICE_SOURCES
     ../../components/service/config_manager.cpp
     ../../components/service/devices_api_snapshot_builder.cpp
     ../../components/service/device_manager.cpp
+    ../../components/service/device_setup_coordinator.cpp
     ../../components/service/effect_executor.cpp
     ../../components/service/read_model_coordinator.cpp
     ../../components/service/network_manager.cpp
@@ -115,6 +116,7 @@ target_include_directories(app_hal_host
         ../../components/app_hal/include
         ../../components/common/include
 )
+target_compile_definitions(app_hal_host PRIVATE SERVICE_RUNTIME_TEST_HOOKS=1)
 zg_apply_component_compile_policy(app_hal_host)
 
 add_library(service_host STATIC ${SERVICE_SOURCES})
@@ -185,6 +187,11 @@ add_executable(test_service_power_command_order test_service_power_command_order
 target_link_libraries(test_service_power_command_order PRIVATE service_host)
 zg_apply_component_compile_policy(test_service_power_command_order)
 add_test(NAME test_service_power_command_order COMMAND test_service_power_command_order)
+
+add_executable(test_service_device_setup test_service_device_setup.cpp)
+target_link_libraries(test_service_device_setup PRIVATE service_host)
+zg_apply_component_compile_policy(test_service_device_setup)
+add_test(NAME test_service_device_setup COMMAND test_service_device_setup)
 
 add_executable(test_matter_endpoint_registry test_matter_endpoint_registry.cpp)
 target_link_libraries(test_matter_endpoint_registry PRIVATE service_host)

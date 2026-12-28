@@ -138,6 +138,13 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
             xEventGroupSetBits(s_sta_event_group, kStaGotIpBit);
         }
         s_sta_has_ip = true;
+        // Wi-Fi and Zigbee share one radio. Without modem sleep Wi-Fi leaves
+        // Zigbee little time to listen, and reports from devices get lost.
+        // hal_wifi_connect_sta_async() turns it off while connecting.
+        const esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        if (ps_err != ESP_OK) {
+            ESP_LOGW(kTag, "Modem sleep not enabled: %s", esp_err_to_name(ps_err));
+        }
         notify_network_up();
     }
 }
@@ -413,6 +420,10 @@ hal_wifi_status_t hal_wifi_stop_ap(void) {
         err = esp_wifi_set_mode(WIFI_MODE_STA);
         if (err == ESP_OK) {
             s_last_mode = WIFI_MODE_STA;
+            if (s_sta_has_ip) {
+                // Modem sleep works only without the AP, so ask for it again.
+                (void)esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+            }
         }
     }
     wifi_ops_unlock();

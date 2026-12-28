@@ -115,10 +115,10 @@ test/target/          - target HAL tests for ESP32-C6
 
 `name`, `manufacturer` and `model` are escaped, so any text a device reports leaves the JSON valid.
 
-After a restart a saved device has `online: false` and `short_addr: 65535` until it joins again or answers the gateway. Once its Zigbee
+After a restart a saved device has `online: false` and `short_addr: 65535` until it answers the gateway, reports something or joins again. Once its Zigbee
 network is up, the gateway asks each saved device in turn whether it is there. A device that answers is online again;
 the others are asked again after a pause that grows from 15 seconds to 10 minutes.
-A battery device that sleeps for longer than 5 seconds at a time may miss the question and stay offline until it joins
+A battery device that sleeps for longer than 5 seconds at a time may miss the question and stay offline until it reports something or joins
 again.
 
 ## `POST /api/devices/name` Contract
@@ -133,6 +133,21 @@ Request: `{"device_id":"00124b0001aa2201","name":"Kitchen lamp"}`. Answer: `{"sa
   It is erased when the device leaves after an accepted removal request, not when the device leaves by itself.
   A removal that is answered by the device joining again under a new `short_addr` still erases the name.
 - A new name is refused with `storage_failed` when the settings storage is almost full.
+
+## Reports From Devices
+
+After a device joins or comes back, the gateway finds its endpoints, reads its manufacturer and model, binds the
+clusters it understands (on/off, temperature, occupancy, battery), asks for reports at least once an hour and reads the
+present values. A device that does not answer is asked again later, or soon after it is heard. After 3 refused
+or 10 unanswered rounds the gateway stops until the device joins or comes back again; a device about which nothing could
+be learned is asked for ever.
+
+- A device that agreed to report readings and then says nothing for 7500 s becomes `stale`.
+- Temperature, occupancy, battery and signal readings are saved to flash at most 10 minutes later; switch and contact
+  states are saved at once.
+- Wi-Fi and Zigbee share one radio. While the page or the network is busy, a report may arrive a few seconds late, when
+  the device repeats it, and is occasionally lost. Wi-Fi modem sleep is on to leave Zigbee time to listen.
+- Contact sensors (IAS Zone) are not enrolled yet, and commands go to endpoint 1 only.
 
 ## `POST /api/config/reporting` Contract
 
@@ -149,7 +164,9 @@ Request JSON fields:
 
 Behavior:
 - invalid key/range payload is rejected with `400`;
-- accepted payload returns `{"accepted":true}` and is applied during runtime queue drain.
+- accepted payload returns `{"accepted":true}` and is stored during runtime queue drain;
+- the device gets the new intervals the next time it is set up: after it joins or comes back, or after a gateway restart;
+- a `max_interval_seconds` above 3600 is sent to the device as 3600, so that a healthy device does not look silent.
 
 ## MQTT Topic Contract (Phase 2)
 

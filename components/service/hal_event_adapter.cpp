@@ -206,6 +206,19 @@ void zigbee_command_result_cb(void* context, uint32_t correlation_id, hal_zigbee
     }
 }
 
+void zigbee_device_endpoint_cb(
+    void* context,
+    uint32_t correlation_id,
+    uint16_t short_addr,
+    uint8_t endpoint,
+    const uint16_t* server_clusters,
+    uint8_t server_cluster_count) noexcept {
+    if (context != nullptr) {
+        static_cast<ServiceRuntime*>(context)->post_zigbee_device_endpoint(
+            correlation_id, short_addr, endpoint, server_clusters, server_cluster_count);
+    }
+}
+
 void zigbee_interview_result_cb(
     void* context,
     uint32_t correlation_id,
@@ -281,7 +294,7 @@ void zigbee_read_attribute_result_cb(
     mapped.endpoint = result->endpoint;
     mapped.cluster_id = result->cluster_id;
     mapped.attribute_id = result->attribute_id;
-    mapped.success = (result->result == HAL_ZIGBEE_RESULT_SUCCESS);
+    mapped.result = map_service_zigbee_result(result->result);
     mapped.value = result->value;
     mapped.value_len = result->value_len;
 
@@ -359,6 +372,7 @@ bool init_hal_event_adapter(ServiceRuntime& runtime) noexcept {
     zigbee_callbacks.on_attribute_report = &zigbee_attribute_report_cb;
     zigbee_callbacks.on_attribute_report_raw = &zigbee_attribute_report_raw_cb;
     zigbee_callbacks.on_command_result = &zigbee_command_result_cb;
+    zigbee_callbacks.on_device_endpoint = &zigbee_device_endpoint_cb;
     zigbee_callbacks.on_interview_result = &zigbee_interview_result_cb;
     zigbee_callbacks.on_bind_result = &zigbee_bind_result_cb;
     zigbee_callbacks.on_configure_reporting_result = &zigbee_configure_reporting_result_cb;

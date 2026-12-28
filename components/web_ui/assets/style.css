@@ -84,7 +84,6 @@ button {
   cursor: pointer;
 }
 button.quiet { background: var(--soft); color: var(--ink); }
-button.quiet[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); }
 button.danger { background: none; box-shadow: inset 0 0 0 1.5px var(--error); color: var(--error); }
 button:disabled { opacity: 0.6; cursor: default; }
 :is(button, input, select, a, summary):focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }

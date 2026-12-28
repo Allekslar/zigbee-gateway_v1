@@ -463,9 +463,12 @@ test("every known reading is shown", async (t) => {
   assert.match(facts(page, "0x0003"), /SwitchOn.*40\.0 °C.*<b>/);
   assert.strictEqual(page.$("device-facts").querySelector("b"), null, "device text is not markup");
   assert.strictEqual(page.$("device-on").getAttribute("aria-pressed"), "true");
+  const next = () => ["device-on", "device-off"].filter((id) => !page.$(id).classList.contains("quiet"));
+  assert.deepStrictEqual(next(), ["device-off"], "the next step stands out");
   page.gateway.devices[2].power_on = false;
   page.poll();
   await page.until(() => page.toggle("0x0003").getAttribute("aria-checked") === "false", "off");
+  assert.deepStrictEqual(next(), ["device-on"]);
   assert(!page.toggle("0x0003").hidden, "a plug that was turned off keeps its switch");
 });
 

@@ -64,11 +64,29 @@ void StatePersistenceCoordinator::note_persist_state_requested() noexcept {
     persist_core_state_pending_.store(true, std::memory_order_release);
 }
 
+void StatePersistenceCoordinator::tick(uint32_t now_ms) noexcept {
+    if (!reading_changed_) {
+        return;
+    }
+    if (!reading_timer_running_) {
+        reading_timer_running_ = true;
+        reading_changed_since_ms_ = now_ms;
+    } else if (now_ms - reading_changed_since_ms_ >= kReadingSaveDelayMs) {
+        note_persist_state_requested();
+    }
+}
+
 StatePersistenceCoordinator::FlushResult StatePersistenceCoordinator::flush_if_needed() noexcept {
     if (!persist_core_state_pending_.exchange(false, std::memory_order_acq_rel)) {
         return FlushResult::kNoop;
     }
-    return persist_current_core_state() ? FlushResult::kFlushed : FlushResult::kFailed;
+    reading_changed_ = false;
+    reading_timer_running_ = false;
+    if (!persist_current_core_state()) {
+        reading_changed_ = true;  // once more after the usual delay
+        return FlushResult::kFailed;
+    }
+    return FlushResult::kFlushed;
 }
 
 bool StatePersistenceCoordinator::persist_current_core_state() noexcept {
