@@ -157,6 +157,12 @@ uint32_t clamp_force_remove_timeout(uint32_t timeout_ms) noexcept {
     return timeout_ms;
 }
 
+// Values that change all day long. Saving each one would wear out the flash.
+bool is_frequent_reading(const core::CoreEvent& event) noexcept {
+    return event.type == core::CoreEventType::kDeviceTelemetryUpdated &&
+           event.telemetry_kind != core::CoreTelemetryKind::kContactIasZoneStatus;
+}
+
 bool decode_raw_u32_le(const ZigbeeRawAttributeReport& report, uint32_t* out_value) noexcept {
     if (out_value == nullptr) {
         return false;
@@ -696,16 +702,34 @@ bool ServiceRuntime::get_device_name(const char* device_id_hex, char* out, std::
            device_name_store_.get(device_id, out, out_capacity);
 }
 
+void ServiceRuntime::post_zigbee_device_endpoint(
+    uint32_t correlation_id,
+    uint16_t short_addr,
+    uint8_t endpoint,
+    const uint16_t* server_clusters,
+    uint8_t count) noexcept {
+    if (!device_setup_coordinator_.note_endpoint(correlation_id, endpoint, server_clusters, count)) {
+        return;  // late, the device may have left
+    }
+    // Here and not after the interview: it may end without some of the endpoints.
+    (void)device_descriptor_store_.mark_pending(short_addr);
+    for (uint8_t i = 0; server_clusters != nullptr && i < count; ++i) {
+        uint16_t cluster_id = 0U;
+        std::memcpy(&cluster_id, server_clusters + i, sizeof(cluster_id));
+        if (cluster_id == kTuyaPrivateClusterId) {
+            (void)device_descriptor_store_.mark_tuya_cluster(short_addr);
+        }
+    }
+}
+
 bool ServiceRuntime::post_zigbee_interview_result(
     uint32_t correlation_id,
     uint16_t short_addr,
     ZigbeeResult result) noexcept {
-    (void)correlation_id;
+    device_setup_coordinator_.note_result(correlation_id, result);
     if (short_addr == core::kUnknownDeviceShortAddr || short_addr == 0x0000U || result != ZigbeeResult::kSuccess) {
         return false;
     }
-
-    request_device_identity_read(short_addr);
 
     core::CoreEvent event{};
     event.type = core::CoreEventType::kDeviceInterviewCompleted;
@@ -718,7 +742,7 @@ bool ServiceRuntime::post_zigbee_bind_result(
     uint32_t correlation_id,
     uint16_t short_addr,
     ZigbeeResult result) noexcept {
-    (void)correlation_id;
+    device_setup_coordinator_.note_result(correlation_id, result);
     if (short_addr == core::kUnknownDeviceShortAddr || short_addr == 0x0000U || result != ZigbeeResult::kSuccess) {
         return false;
     }
@@ -734,7 +758,7 @@ bool ServiceRuntime::post_zigbee_configure_reporting_result(
     uint32_t correlation_id,
     uint16_t short_addr,
     ZigbeeResult result) noexcept {
-    (void)correlation_id;
+    device_setup_coordinator_.note_result(correlation_id, result);
     if (short_addr == core::kUnknownDeviceShortAddr || short_addr == 0x0000U || result != ZigbeeResult::kSuccess) {
         return false;
     }
@@ -746,37 +770,11 @@ bool ServiceRuntime::post_zigbee_configure_reporting_result(
     return push_event(event);
 }
 
-void ServiceRuntime::request_device_identity_read(uint16_t short_addr) noexcept {
-    static constexpr uint8_t kDefaultEndpoint = 1U;
-    static constexpr uint16_t kBasicClusterId = 0x0000U;
-    static constexpr uint16_t kManufacturerNameAttrId = 0x0004U;
-    static constexpr uint16_t kModelIdentifierAttrId = 0x0005U;
-
-    device_descriptor_store_.mark_pending(short_addr);
-
-    const uint32_t corr_mfr = next_operation_request_id();
-    const uint32_t corr_model = next_operation_request_id();
-
-    const hal_zigbee_status_t mfr_status = hal_zigbee_request_read_attribute(
-        corr_mfr, short_addr, kDefaultEndpoint, kBasicClusterId, kManufacturerNameAttrId);
-    const hal_zigbee_status_t model_status = hal_zigbee_request_read_attribute(
-        corr_model, short_addr, kDefaultEndpoint, kBasicClusterId, kModelIdentifierAttrId);
-
-    SR_LOGI(
-        "Identity read requested short_addr=0x%04x mfr_status=%d model_status=%d",
-        static_cast<unsigned>(short_addr),
-        static_cast<int>(mfr_status),
-        static_cast<int>(model_status));
-
-    if (mfr_status != HAL_ZIGBEE_STATUS_OK && model_status != HAL_ZIGBEE_STATUS_OK) {
-        device_descriptor_store_.mark_failed(short_addr);
-    }
-}
-
 bool ServiceRuntime::post_zigbee_read_attribute_result(
     uint32_t correlation_id,
     const ZigbeeReadAttributeResult& result) noexcept {
-    (void)correlation_id;
+    device_setup_coordinator_.note_result(correlation_id, result.result);
+    const bool success = result.result == ZigbeeResult::kSuccess;
 
     static constexpr uint16_t kBasicClusterId = 0x0000U;
     static constexpr uint16_t kManufacturerNameAttrId = 0x0004U;
@@ -787,10 +785,20 @@ bool ServiceRuntime::post_zigbee_read_attribute_result(
     }
 
     if (result.cluster_id != kBasicClusterId) {
-        return true;
+        if (!success || result.value == nullptr || result.value_len == 0U) {
+            return true;  // the device does not have this value
+        }
+        ZigbeeRawAttributeReport report{};
+        report.short_addr = result.short_addr;
+        report.endpoint = result.endpoint;
+        report.cluster_id = result.cluster_id;
+        report.attribute_id = result.attribute_id;
+        report.payload = result.value;
+        report.payload_len = result.value_len;
+        return post_zigbee_attribute_report_raw(report);
     }
 
-    if (!result.success || result.value == nullptr || result.value_len == 0U) {
+    if (!success || result.value == nullptr || result.value_len == 0U) {
         SR_LOGW(
             "Identity read failed short_addr=0x%04x attr=0x%04x",
             static_cast<unsigned>(result.short_addr),
@@ -828,13 +836,14 @@ void ServiceRuntime::maybe_start_tuya_init(uint16_t short_addr) noexcept {
     if (tuya_init_coordinator_.status(short_addr) != TuyaInitStatus::kNotStarted) {
         return;
     }
-    const DeviceDescriptorEntry* identity = device_descriptor_store_.find(short_addr);
-    if (identity == nullptr || identity->status != DeviceDescriptorStatus::kResolved) {
+    DeviceDescriptorEntry identity{};
+    if (!device_descriptor_store_.find(short_addr, &identity) || !identity.has_tuya_cluster ||
+        identity.status != DeviceDescriptorStatus::kResolved) {
         return;
     }
     TuyaFingerprint fp{};
-    fp.manufacturer = identity->manufacturer.data();
-    fp.model = identity->model.data();
+    fp.manufacturer = identity.manufacturer.data();
+    fp.model = identity.model.data();
     fp.endpoint = 1;
     if (!tuya_translator_.has_plugin(fp)) {
         return;
@@ -865,10 +874,11 @@ bool ServiceRuntime::try_tuya_translate(const ZigbeeRawAttributeReport& report, 
     view.data_len = report.payload_len;
 
     TuyaFingerprint fingerprint{};
-    const DeviceDescriptorEntry* identity = device_descriptor_store_.find(report.short_addr);
-    if (identity != nullptr && identity->status == DeviceDescriptorStatus::kResolved) {
-        fingerprint.manufacturer = identity->manufacturer.data();
-        fingerprint.model = identity->model.data();
+    DeviceDescriptorEntry identity{};
+    if (device_descriptor_store_.find(report.short_addr, &identity) &&
+        identity.status == DeviceDescriptorStatus::kResolved) {
+        fingerprint.manufacturer = identity.manufacturer.data();
+        fingerprint.model = identity.model.data();
     }
     fingerprint.endpoint = report.endpoint;
 
@@ -936,14 +946,16 @@ bool ServiceRuntime::try_tuya_translate(const ZigbeeRawAttributeReport& report, 
 bool ServiceRuntime::try_execute_tuya_on_off(const core::CoreEffect& effect, bool* routed) noexcept {
     *routed = false;
 
-    const DeviceDescriptorEntry* identity = device_descriptor_store_.find(effect.device_short_addr);
-    if (identity == nullptr || identity->status != DeviceDescriptorStatus::kResolved) {
+    // The same Tuya models exist with ordinary On/Off only: ask what the device has.
+    DeviceDescriptorEntry identity{};
+    if (!device_descriptor_store_.find(effect.device_short_addr, &identity) || !identity.has_tuya_cluster ||
+        identity.status != DeviceDescriptorStatus::kResolved) {
         return false;
     }
 
     TuyaFingerprint fp{};
-    fp.manufacturer = identity->manufacturer.data();
-    fp.model = identity->model.data();
+    fp.manufacturer = identity.manufacturer.data();
+    fp.model = identity.model.data();
     fp.endpoint = 1;
 
     TuyaCommandRequest request{};
@@ -954,9 +966,9 @@ bool ServiceRuntime::try_execute_tuya_on_off(const core::CoreEffect& effect, boo
     if (!encode.plugin_found || !encode.dp_command.supported) {
         return false;
     }
-    *routed = true;
 
-    return hal_zigbee_send_tuya_dp(
+    // Not sent (the board cannot do it yet): the caller tries ordinary On/Off.
+    *routed = hal_zigbee_send_tuya_dp(
                effect.correlation_id,
                effect.device_short_addr,
                encode.dp_command.endpoint,
@@ -964,12 +976,14 @@ bool ServiceRuntime::try_execute_tuya_on_off(const core::CoreEffect& effect, boo
                static_cast<uint8_t>(encode.dp_command.dp_type),
                encode.dp_command.value,
                encode.dp_command.value_len) == HAL_ZIGBEE_STATUS_OK;
+    return *routed;
 }
 
 bool ServiceRuntime::post_zigbee_attribute_report_raw(const ZigbeeRawAttributeReport& report) noexcept {
     if (report.short_addr == core::kUnknownDeviceShortAddr || report.short_addr == 0x0000U) {
         return false;
     }
+    device_setup_coordinator_.note_heard(report.short_addr);
     const uint32_t now_ms = monotonic_now_ms();
     const core::DeviceId device_id = resolve_device_id_for_short_addr(report.short_addr);
 
@@ -1499,22 +1513,44 @@ bool ServiceRuntime::ensure_ota_worker_started() noexcept {
 }
 #endif
 
+void ServiceRuntime::forget_short_addr(uint16_t short_addr) noexcept {
+    device_setup_coordinator_.cancel(short_addr);
+    (void)device_descriptor_store_.remove(short_addr);
+    tuya_init_coordinator_.notify_device_removed(short_addr);
+}
+
+ReportingManager::OccupancyPolicy ServiceRuntime::occupancy_policy() const noexcept {
+    ReportingManager::OccupancyPolicy policy{};
+    policy.debounce_ms = config_manager_.motion_occupancy_debounce_ms();
+    policy.hold_ms = config_manager_.motion_occupancy_hold_ms();
+    return policy;
+}
+
+std::size_t ServiceRuntime::release_due_occupancy() noexcept {
+    std::size_t queued = 0U;
+    core::CoreEvent event{};
+    while (reporting_manager_.take_due_occupancy(monotonic_now_ms(), occupancy_policy(), &event)) {
+        event.device_id = resolve_device_id_for_short_addr(event.device_short_addr);
+        if (push_event(event)) {
+            ++queued;
+        } else {
+            (void)stats_.dropped_events.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return queued;
+}
+
 void ServiceRuntime::apply_managers(const core::CoreEvent& event) noexcept {
     if (event.type == core::CoreEventType::kAttributeReported &&
         event.cluster_id == 0x0406U &&
         event.attribute_id == 0x0000U) {
         const bool occupied_raw = (event.value_u32 & 0x01U) != 0U;
-        ReportingManager::OccupancyPolicy occupancy_policy{};
-        occupancy_policy.debounce_ms = config_manager_.motion_occupancy_debounce_ms();
-        occupancy_policy.hold_ms = config_manager_.motion_occupancy_hold_ms();
-
         core::CoreEvent domain_event{};
-        if (reporting_manager_.normalize_occupancy_report(
-                event.device_short_addr,
-                occupied_raw,
-                monotonic_now_ms(),
-                occupancy_policy,
-                &domain_event)) {
+        (void)reporting_manager_.normalize_occupancy_report(
+            event.device_short_addr, occupied_raw, monotonic_now_ms(), occupancy_policy(), &domain_event);
+        if (domain_event.type != core::CoreEventType::kUnknown) {
+            domain_event.device_id =
+                event.device_id.valid() ? event.device_id : resolve_device_id_for_short_addr(event.device_short_addr);
             if (!push_event(domain_event)) {
                 (void)stats_.dropped_events.fetch_add(1, std::memory_order_relaxed);
             }
@@ -1554,8 +1590,27 @@ void ServiceRuntime::apply_managers(const core::CoreEvent& event) noexcept {
             handle_matter_endpoint_removal_on_device_left(leaving_device_id);
             device_name_store_.on_device_left(leaving_device_id);
         }
+        forget_short_addr(event.device_short_addr);
     } else if (event.type == core::CoreEventType::kDeviceJoined) {
         device_name_store_.on_device_joined(event.device_id);
+        core::CoreRegistry::SnapshotRef before{};
+        if (event.device_id.valid() && registry_->pin_current(&before)) {
+            const auto& devices = before.state->devices;
+            const auto known = std::find_if(devices.begin(), devices.end(), [&event](const auto& device) {
+                return device.device_id == event.device_id;
+            });
+            const uint16_t old_short_addr =
+                known == devices.end() ? core::kUnknownDeviceShortAddr : known->short_addr;
+            registry_->release_snapshot(&before);
+            const core::DeviceId present_owner = resolve_device_id_for_short_addr(old_short_addr);
+            const bool taken_over = present_owner.valid() && !(present_owner == event.device_id);
+            if (old_short_addr != event.device_short_addr && old_short_addr != core::kUnknownDeviceShortAddr &&
+                !taken_over) {
+                forget_short_addr(old_short_addr);
+                reporting_manager_.forget(old_short_addr);
+            }
+        }
+        device_setup_coordinator_.start(event.device_short_addr, last_tick_ms_.load(std::memory_order_acquire));
     }
 
     event_bus_.publish(event);
@@ -1584,9 +1639,13 @@ void ServiceRuntime::handle_matter_endpoint_removal_on_device_left(const core::D
     // kDeviceLeft (core_reducer.cpp), executed right after this returns.
 }
 
-void ServiceRuntime::execute_effects(const core::CoreEffectList& effects) noexcept {
+void ServiceRuntime::execute_effects(const core::CoreEffectList& effects, bool save_later) noexcept {
     for (uint8_t i = 0; i < effects.count; ++i) {
         const core::CoreEffect& effect = effects.items[i];
+        if (effect.type == core::CoreEffectType::kPersistState && save_later) {
+            state_persistence_coordinator_.note_reading_changed();
+            continue;
+        }
 
         bool ok = false;
         if (effect.type == core::CoreEffectType::kSendZigbeeOnOff) {
@@ -1732,7 +1791,7 @@ std::size_t ServiceRuntime::process_pending() noexcept {
             }
         }
 
-        execute_effects(reduced.effects);
+        execute_effects(reduced.effects, is_frequent_reading(event));
     }
 
     if (overall_progress) {
@@ -1752,7 +1811,11 @@ std::size_t ServiceRuntime::tick(uint32_t now_ms) noexcept {
     (void)drain_mqtt_status_update();
     process_zigbee_network_policy(now_ms);
     zigbee_lifecycle_coordinator_.look_for_saved_devices(*this, now_ms);
+    device_setup_coordinator_.tick(*this, now_ms);
+    state_persistence_coordinator_.tick(now_ms);
     std::size_t queued = command_manager_.process_timeouts(*this, now_ms);
+
+    queued += release_due_occupancy();
 
     std::array<uint16_t, core::kMaxDevices> stale_short_addrs{};
     const std::size_t stale_count =
@@ -1761,6 +1824,7 @@ std::size_t ServiceRuntime::tick(uint32_t now_ms) noexcept {
         core::CoreEvent stale_event{};
         stale_event.type = core::CoreEventType::kDeviceStale;
         stale_event.device_short_addr = stale_short_addrs[i];
+        stale_event.device_id = resolve_device_id_for_short_addr(stale_short_addrs[i]);
         if (push_event(stale_event)) {
             ++queued;
         } else {

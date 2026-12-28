@@ -10,6 +10,7 @@ namespace service {
 void TuyaInitCoordinator::notify_device_resolved(
     uint16_t short_addr,
     const TuyaInitPlan& plan) noexcept {
+    RuntimeLockGuard guard(lock_);
     TuyaInitEntry* entry = find(short_addr);
     if (entry == nullptr) {
         entry = allocate(short_addr);
@@ -30,6 +31,7 @@ void TuyaInitCoordinator::notify_device_resolved(
 }
 
 void TuyaInitCoordinator::notify_device_removed(uint16_t short_addr) noexcept {
+    RuntimeLockGuard guard(lock_);
     TuyaInitEntry* entry = find(short_addr);
     if (entry != nullptr) {
         *entry = TuyaInitEntry{};
@@ -37,6 +39,7 @@ void TuyaInitCoordinator::notify_device_removed(uint16_t short_addr) noexcept {
 }
 
 TuyaInitAction TuyaInitCoordinator::tick(uint32_t now_ms) noexcept {
+    RuntimeLockGuard guard(lock_);
     for (auto& entry : entries_) {
         if (!entry.in_use || entry.status != TuyaInitStatus::kWaitingAck) {
             continue;
@@ -82,6 +85,7 @@ TuyaInitAction TuyaInitCoordinator::tick(uint32_t now_ms) noexcept {
 }
 
 bool TuyaInitCoordinator::notify_ack(uint32_t correlation_id, bool success) noexcept {
+    RuntimeLockGuard guard(lock_);
     TuyaInitEntry* entry = find_by_correlation_id(correlation_id);
     if (entry == nullptr) {
         return false;
@@ -109,6 +113,7 @@ bool TuyaInitCoordinator::notify_ack(uint32_t correlation_id, bool success) noex
 }
 
 TuyaInitStatus TuyaInitCoordinator::status(uint16_t short_addr) const noexcept {
+    RuntimeLockGuard guard(lock_);
     const TuyaInitEntry* entry = find(short_addr);
     if (entry == nullptr) {
         return TuyaInitStatus::kNotStarted;
@@ -117,6 +122,7 @@ TuyaInitStatus TuyaInitCoordinator::status(uint16_t short_addr) const noexcept {
 }
 
 void TuyaInitCoordinator::clear() noexcept {
+    RuntimeLockGuard guard(lock_);
     std::fill(entries_.begin(), entries_.end(), TuyaInitEntry{});
     correlation_id_counter_ = kTuyaInitCorrelationIdBase;
 }

@@ -117,6 +117,8 @@ ReportingManager::RuntimeActions ReportingManager::handle_event(const core::Core
                 actions.request_interview = true;
             }
             entry.stale_pending = false;
+            entry.expects_readings = false;  // to be agreed again
+            entry.last_report_at_ms = 0U;    // the time away is not silence
             break;
 
         case core::CoreEventType::kDeviceInterviewCompleted:
@@ -260,7 +262,8 @@ std::size_t ReportingManager::collect_stale_candidates(
         if (entry.short_addr == core::kUnknownDeviceShortAddr) {
             continue;
         }
-        if (entry.state != State::kReportingActive || entry.last_report_at_ms == 0U || entry.stale_pending) {
+        if (entry.state != State::kReportingActive || entry.last_report_at_ms == 0U || entry.stale_pending ||
+            !entry.expects_readings) {
             continue;
         }
 
@@ -350,6 +353,20 @@ bool ReportingManager::resolve_profile_for_device(
     return config.resolve_reporting_profile(key, classify_device_class(cluster_id), out);
 }
 
+void ReportingManager::forget(uint16_t short_addr) noexcept {
+    const int index = valid_short_addr(short_addr) ? find_index(entries_, short_addr) : -1;
+    if (index >= 0) {
+        entries_[static_cast<std::size_t>(index)] = Entry{};
+    }
+}
+
+void ReportingManager::expect_readings(uint16_t short_addr) noexcept {
+    const int index = valid_short_addr(short_addr) ? find_index(entries_, short_addr) : -1;
+    if (index >= 0) {
+        entries_[static_cast<std::size_t>(index)].expects_readings = true;
+    }
+}
+
 bool ReportingManager::normalize_occupancy_report(
     uint16_t short_addr,
     bool occupied_raw,
@@ -371,6 +388,7 @@ bool ReportingManager::normalize_occupancy_report(
 
     Entry& entry = entries_[static_cast<std::size_t>(index)];
     bool emit = false;
+    fill_occupancy_event(entry, now_ms, out_domain_event);
 
     if (!entry.occupancy_valid) {
         entry.occupancy_valid = true;
@@ -381,8 +399,11 @@ bool ReportingManager::normalize_occupancy_report(
         entry.occupancy_pending_valid = false;
     } else {
         // Hold-time: suppress quick occupied->clear transitions after recent motion.
-        if (!occupied_raw && policy.hold_ms > 0U &&
+        if (!occupied_raw && policy.hold_ms > 0U && entry.occupancy_hold_until_ms != 0U &&
             !is_due(now_ms, entry.occupancy_hold_until_ms)) {
+            entry.occupancy_pending_valid = true;
+            entry.occupancy_pending_target = false;
+            entry.occupancy_pending_since_ms = entry.occupancy_hold_until_ms;
             return false;
         }
 
@@ -413,20 +434,47 @@ bool ReportingManager::normalize_occupancy_report(
         return false;
     }
 
-    if (entry.occupancy_stable && policy.hold_ms > 0U) {
-        entry.occupancy_hold_until_ms = now_ms + policy.hold_ms;
-    } else if (!entry.occupancy_stable) {
-        entry.occupancy_hold_until_ms = 0U;
-    }
-
-    *out_domain_event = core::CoreEvent{};
-    out_domain_event->type = core::CoreEventType::kDeviceTelemetryUpdated;
-    out_domain_event->device_short_addr = short_addr;
-    out_domain_event->value_u32 = now_ms;
-    out_domain_event->telemetry_kind = core::CoreTelemetryKind::kOccupancy;
-    out_domain_event->telemetry_i32 = entry.occupancy_stable ? 1 : 0;
-    out_domain_event->telemetry_valid = true;
+    accept_occupancy(entry, entry.occupancy_stable, now_ms, policy, out_domain_event);
     return true;
+}
+
+bool ReportingManager::take_due_occupancy(
+    uint32_t now_ms, const OccupancyPolicy& policy, core::CoreEvent* out_domain_event) noexcept {
+    if (out_domain_event == nullptr) {
+        return false;
+    }
+    for (Entry& entry : entries_) {
+        if (entry.occupancy_hold_until_ms != 0U && is_due(now_ms, entry.occupancy_hold_until_ms)) {
+            entry.occupancy_hold_until_ms = 0U;  // or it would lie ahead again after half a clock turn
+        }
+    }
+    const auto due = std::find_if(entries_.begin(), entries_.end(), [now_ms, &policy](const Entry& entry) {
+        return entry.short_addr != core::kUnknownDeviceShortAddr && entry.occupancy_pending_valid &&
+               is_due(now_ms, entry.occupancy_pending_since_ms + policy.debounce_ms);
+    });
+    if (due == entries_.end()) {
+        return false;
+    }
+    accept_occupancy(*due, due->occupancy_pending_target, now_ms, policy, out_domain_event);
+    return true;
+}
+
+void ReportingManager::accept_occupancy(
+    Entry& entry, bool occupied, uint32_t now_ms, const OccupancyPolicy& policy, core::CoreEvent* out) noexcept {
+    entry.occupancy_stable = occupied;
+    entry.occupancy_pending_valid = false;
+    entry.occupancy_hold_until_ms = occupied && policy.hold_ms > 0U ? now_ms + policy.hold_ms : 0U;
+    fill_occupancy_event(entry, now_ms, out);
+}
+
+void ReportingManager::fill_occupancy_event(const Entry& entry, uint32_t now_ms, core::CoreEvent* out) noexcept {
+    *out = core::CoreEvent{};
+    out->type = core::CoreEventType::kDeviceTelemetryUpdated;
+    out->device_short_addr = entry.short_addr;
+    out->value_u32 = now_ms;
+    out->telemetry_kind = core::CoreTelemetryKind::kOccupancy;
+    out->telemetry_i32 = entry.occupancy_stable ? 1 : 0;
+    out->telemetry_valid = true;
 }
 
 }  // namespace service

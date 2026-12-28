@@ -17,6 +17,7 @@
 #include "device_name_store.hpp"
 #include "device_locator_registry.hpp"
 #include "device_manager.hpp"
+#include "device_setup_coordinator.hpp"
 #include "tuya_init_coordinator.hpp"
 #include "tuya_translator.hpp"
 #include "effect_executor.hpp"
@@ -106,6 +107,14 @@ public:
         const char* device_id_hex, uint16_t* out_short_addr) noexcept override;
     DeviceNameResult set_device_name(const char* device_id_hex, const char* name) noexcept override;
     bool get_device_name(const char* device_id_hex, char* out, std::size_t out_capacity) const noexcept override;
+    void post_zigbee_device_endpoint(
+        uint32_t correlation_id,
+        uint16_t short_addr,
+        uint8_t endpoint,
+        const uint16_t* server_clusters,
+        uint8_t count) noexcept;
+    // Runtime task only.
+    void note_periodic_readings(uint16_t short_addr) noexcept { reporting_manager_.expect_readings(short_addr); }
     bool post_zigbee_interview_result(
         uint32_t correlation_id,
         uint16_t short_addr,
@@ -205,7 +214,7 @@ private:
     void note_ota_poll_status(uint32_t request_id, OtaPollStatus status) noexcept;
     void note_rcp_update_poll_status(uint32_t request_id, RcpUpdatePollStatus status) noexcept;
     void apply_managers(const core::CoreEvent& event) noexcept;
-    void execute_effects(const core::CoreEffectList& effects) noexcept;
+    void execute_effects(const core::CoreEffectList& effects, bool save_later) noexcept;
     bool drain_command_requests() noexcept;
     bool drain_command_results() noexcept;
     bool drain_nvs_writes() noexcept;
@@ -224,8 +233,10 @@ private:
     bool request_join_window_open(uint16_t duration_seconds) noexcept;
     void process_zigbee_network_policy(uint32_t now_ms) noexcept;
     void set_join_window_cache(bool open, uint16_t seconds_left) noexcept;
-    void request_device_identity_read(uint16_t short_addr) noexcept;
     bool try_tuya_translate(const ZigbeeRawAttributeReport& report, uint32_t now_ms) noexcept;
+    void forget_short_addr(uint16_t short_addr) noexcept;
+    ReportingManager::OccupancyPolicy occupancy_policy() const noexcept;
+    std::size_t release_due_occupancy() noexcept;
     bool try_execute_tuya_on_off(const core::CoreEffect& effect, bool* routed) noexcept;
     void maybe_start_tuya_init(uint16_t short_addr) noexcept;
     bool try_route_tuya_init_result(const core::CoreCommandResult& result) noexcept;
@@ -314,6 +325,7 @@ private:
     ReadModelCoordinator read_model_coordinator_;
     StatePersistenceCoordinator state_persistence_coordinator_;
     ZigbeeLifecycleCoordinator zigbee_lifecycle_coordinator_;
+    DeviceSetupCoordinator device_setup_coordinator_{};
     DeviceDescriptorStore device_descriptor_store_{};
     DeviceNameStore device_name_store_{};
     DeviceLocatorRegistry device_locator_registry_{};

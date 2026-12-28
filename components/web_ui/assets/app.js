@@ -1007,6 +1007,10 @@
     const on = pending ? pending.on : Boolean(device.power_on);
     deviceUi.on.setAttribute("aria-pressed", String(on));
     deviceUi.off.setAttribute("aria-pressed", String(!on));
+    // The next step stands out, not the present state. The other button still
+    // works: what is shown may lag behind the device.
+    deviceUi.on.classList.toggle("quiet", on);
+    deviceUi.off.classList.toggle("quiet", !on);
     deviceUi.remove.disabled = Boolean(device.force_remove_armed);
     const content = JSON.stringify([language, rows]);
     if (deviceUi.facts.dataset.content === content) {

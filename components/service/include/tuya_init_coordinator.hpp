@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "runtime_lock.hpp"
 #include "tuya_plugin.hpp"
 
 namespace service {
@@ -65,6 +66,7 @@ private:
     TuyaInitEntry* find_by_correlation_id(uint32_t correlation_id) noexcept;
     uint32_t next_correlation_id() noexcept;
 
+    mutable RuntimeLock lock_{};  // any task may call the public methods
     std::array<TuyaInitEntry, kTuyaInitMaxDevices> entries_{};
     uint32_t correlation_id_counter_{kTuyaInitCorrelationIdBase};
 };

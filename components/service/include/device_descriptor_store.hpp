@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "runtime_lock.hpp"
 #include "service_public_types.hpp"
 
 namespace service {
@@ -25,18 +26,23 @@ enum class DeviceDescriptorStatus : uint8_t {
 struct DeviceDescriptorEntry {
     uint16_t short_addr{kUnknownShortAddr};
     DeviceDescriptorStatus status{DeviceDescriptorStatus::kUnknown};
+    bool has_tuya_cluster{false};
     std::array<char, kDeviceDescriptorManufacturerMaxLen> manufacturer{};
     std::array<char, kDeviceDescriptorModelMaxLen> model{};
 };
 
+// Written by the task that delivers Zigbee answers, read by others: find()
+// gives a copy.
 class DeviceDescriptorStore {
 public:
     bool mark_pending(uint16_t short_addr) noexcept;
     bool store_manufacturer(uint16_t short_addr, const char* value, std::size_t len) noexcept;
     bool store_model(uint16_t short_addr, const char* value, std::size_t len) noexcept;
+    // The device takes Tuya data point commands (cluster 0xEF00).
+    bool mark_tuya_cluster(uint16_t short_addr) noexcept;
     bool mark_failed(uint16_t short_addr) noexcept;
 
-    const DeviceDescriptorEntry* find(uint16_t short_addr) const noexcept;
+    bool find(uint16_t short_addr, DeviceDescriptorEntry* out) const noexcept;
     bool remove(uint16_t short_addr) noexcept;
     void clear() noexcept;
 
@@ -45,6 +51,7 @@ private:
     DeviceDescriptorEntry* find_mutable(uint16_t short_addr) noexcept;
     void try_resolve(DeviceDescriptorEntry& entry) noexcept;
 
+    mutable RuntimeLock lock_{};
     std::array<DeviceDescriptorEntry, kServiceMaxDevices> entries_{};
 };
 

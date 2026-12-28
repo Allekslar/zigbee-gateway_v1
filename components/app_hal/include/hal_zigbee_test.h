@@ -16,6 +16,31 @@
 extern "C" {
 #endif
 
+typedef enum {
+    HAL_ZIGBEE_TEST_REQUEST_NONE = 0,
+    HAL_ZIGBEE_TEST_REQUEST_INTERVIEW,
+    HAL_ZIGBEE_TEST_REQUEST_BIND,
+    HAL_ZIGBEE_TEST_REQUEST_CONFIGURE_REPORTING,
+    HAL_ZIGBEE_TEST_REQUEST_READ_ATTRIBUTE,
+    HAL_ZIGBEE_TEST_REQUEST_ON_OFF,
+    HAL_ZIGBEE_TEST_REQUEST_TUYA_DP,
+} hal_zigbee_test_request_kind_t;
+
+typedef struct {
+    hal_zigbee_test_request_kind_t kind;
+    uint32_t correlation_id;
+    uint16_t short_addr;
+    uint8_t endpoint;
+    uint16_t cluster_id;
+    uint16_t attribute_id;
+    uint16_t min_interval_seconds;
+    uint16_t max_interval_seconds;
+    uint32_t reportable_change;
+} hal_zigbee_test_request_t;
+
+// The last request sent by the mock, and how many there were.
+unsigned hal_zigbee_test_last_request(hal_zigbee_test_request_t* request_out);
+
 void hal_zigbee_notify_device_joined(uint16_t short_addr);
 void hal_zigbee_notify_device_left(uint16_t short_addr);
 // Identity-aware variants (ieee_addr: HAL_ZIGBEE_IEEE_ADDR_LEN bytes, or NULL
@@ -39,6 +64,15 @@ void hal_zigbee_notify_configure_reporting_result(
     uint32_t correlation_id,
     uint16_t short_addr,
     hal_zigbee_result_t result);
+void hal_zigbee_notify_device_endpoint(
+    uint32_t correlation_id,
+    uint16_t short_addr,
+    uint8_t endpoint,
+    const uint16_t* server_clusters,
+    uint8_t server_cluster_count);
+void hal_zigbee_notify_read_attribute_result(
+    uint32_t correlation_id,
+    const hal_zigbee_read_attr_result_t* result);
 void hal_zigbee_notify_attribute_report_raw(const hal_zigbee_raw_attribute_report_t* report);
 
 void hal_zigbee_simulate_device_joined(uint16_t short_addr);
@@ -65,6 +99,8 @@ void hal_zigbee_simulate_reporting_config_result(
     hal_zigbee_result_t result);
 void hal_zigbee_simulate_network_formed(bool formed);
 void hal_zigbee_simulate_start_network_formation_status_once(hal_zigbee_status_t status);
+// The board cannot send Tuya data points yet.
+void hal_zigbee_simulate_tuya_dp_failure(bool fail);
 void hal_zigbee_simulate_init_failures(unsigned count);
 
 void hal_zigbee_test_apply_permit_join_status(uint8_t duration_seconds);
