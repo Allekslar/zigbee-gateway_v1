@@ -626,6 +626,26 @@ bool ServiceRuntime::post_zigbee_device_found(uint16_t short_addr, const core::D
     return zigbee_lifecycle_coordinator_.handle_device_found(*this, short_addr, device_id);
 }
 
+void ServiceRuntime::note_device_heard(uint16_t short_addr) noexcept {
+    if (device_presence_monitor_.note_heard(short_addr, monotonic_now_ms())) {
+        (void)zigbee_lifecycle_coordinator_.handle_device_back(*this, short_addr);
+    }
+}
+
+void ServiceRuntime::note_device_doubt(uint16_t short_addr) noexcept {
+    device_presence_monitor_.note_doubt(short_addr, monotonic_now_ms());
+}
+
+void ServiceRuntime::post_zigbee_device_checked(uint16_t short_addr, bool answered, bool always_listens) noexcept {
+    if (device_presence_monitor_.note_answer(short_addr, answered, always_listens)) {
+        (void)zigbee_lifecycle_coordinator_.handle_device_back(*this, short_addr);
+    }
+}
+
+void ServiceRuntime::post_zigbee_device_unavailable(uint16_t short_addr) noexcept {
+    note_device_doubt(short_addr);
+}
+
 core::DeviceId ServiceRuntime::resolve_device_id_for_short_addr(uint16_t short_addr) noexcept {
     DeviceLocatorEntry entry{};
     if (device_locator_registry_.find_by_short_addr(short_addr, &entry)) {
@@ -984,6 +1004,7 @@ bool ServiceRuntime::post_zigbee_attribute_report_raw(const ZigbeeRawAttributeRe
         return false;
     }
     device_setup_coordinator_.note_heard(report.short_addr);
+    note_device_heard(report.short_addr);  // first: a device that is back goes online before its report
     const uint32_t now_ms = monotonic_now_ms();
     const core::DeviceId device_id = resolve_device_id_for_short_addr(report.short_addr);
 
@@ -1515,6 +1536,7 @@ bool ServiceRuntime::ensure_ota_worker_started() noexcept {
 
 void ServiceRuntime::forget_short_addr(uint16_t short_addr) noexcept {
     device_setup_coordinator_.cancel(short_addr);
+    device_presence_monitor_.forget(short_addr);
     (void)device_descriptor_store_.remove(short_addr);
     tuya_init_coordinator_.notify_device_removed(short_addr);
 }
@@ -1610,7 +1632,20 @@ void ServiceRuntime::apply_managers(const core::CoreEvent& event) noexcept {
                 reporting_manager_.forget(old_short_addr);
             }
         }
-        device_setup_coordinator_.start(event.device_short_addr, last_tick_ms_.load(std::memory_order_acquire));
+        const uint32_t now_ms = last_tick_ms_.load(std::memory_order_acquire);
+        device_setup_coordinator_.start(event.device_short_addr, now_ms);
+        core::CoreEvent displaced{};
+        displaced.type = core::CoreEventType::kDeviceUnreachable;
+        displaced.device_id = device_presence_monitor_.start(event.device_short_addr, event.device_id, now_ms);
+        displaced.device_short_addr = event.device_short_addr;
+        if (displaced.device_id.valid()) {
+            (void)push_event(displaced);  // its address belongs to another device now
+        }
+    } else if (event.type == core::CoreEventType::kDeviceUnreachable) {
+        if (resolve_device_id_for_short_addr(event.device_short_addr) == event.device_id) {
+            device_setup_coordinator_.cancel(event.device_short_addr);  // starts again when it is back
+        }
+        zigbee_lifecycle_coordinator_.search_again(last_tick_ms_.load(std::memory_order_acquire));
     }
 
     event_bus_.publish(event);
@@ -1755,6 +1790,10 @@ std::size_t ServiceRuntime::process_pending() noexcept {
         overall_progress = true;
         (void)stats_.processed_events.fetch_add(1, std::memory_order_relaxed);
 
+        if (event.type == core::CoreEventType::kDeviceUnreachable &&
+            device_presence_monitor_.is_present(event.device_id)) {
+            continue;  // it came back while this event was in the queue
+        }
         apply_managers(event);
 
         if (event.type == core::CoreEventType::kNetworkDown) {
@@ -1812,6 +1851,7 @@ std::size_t ServiceRuntime::tick(uint32_t now_ms) noexcept {
     process_zigbee_network_policy(now_ms);
     zigbee_lifecycle_coordinator_.look_for_saved_devices(*this, now_ms);
     device_setup_coordinator_.tick(*this, now_ms);
+    device_presence_monitor_.tick(*this, now_ms);
     state_persistence_coordinator_.tick(now_ms);
     std::size_t queued = command_manager_.process_timeouts(*this, now_ms);
 

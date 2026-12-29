@@ -84,6 +84,11 @@ void hal_zigbee_simulate_device_left_with_identity(uint16_t short_addr, const ui
 void hal_zigbee_simulate_device_found(uint16_t short_addr, const uint8_t* ieee_addr);
 // How many times hal_zigbee_find_device() was called, and for which device last.
 unsigned hal_zigbee_test_find_requests(uint16_t* last_short_addr_out, uint8_t* ieee_addr_out);
+// The same for hal_zigbee_check_device(). Its answer is given by the notify functions.
+unsigned hal_zigbee_test_check_requests(uint16_t* last_short_addr_out);
+void hal_zigbee_simulate_check_failure(bool fail);
+void hal_zigbee_notify_device_checked(uint16_t short_addr, bool answered, bool always_listens);
+void hal_zigbee_notify_device_unavailable(uint16_t short_addr);
 void hal_zigbee_simulate_attribute_report(
     uint16_t short_addr,
     uint16_t cluster_id,

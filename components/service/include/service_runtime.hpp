@@ -17,6 +17,7 @@
 #include "device_name_store.hpp"
 #include "device_locator_registry.hpp"
 #include "device_manager.hpp"
+#include "device_presence_monitor.hpp"
 #include "device_setup_coordinator.hpp"
 #include "tuya_init_coordinator.hpp"
 #include "tuya_translator.hpp"
@@ -96,6 +97,8 @@ public:
     RcpUpdateSubmitStatus post_rcp_update_start(const RcpUpdateRequest& request) noexcept override;
     bool post_open_join_window(uint32_t request_id, uint16_t duration_seconds) noexcept override;
     bool post_zigbee_device_found(uint16_t short_addr, const core::DeviceId& device_id) noexcept;
+    void post_zigbee_device_checked(uint16_t short_addr, bool answered, bool always_listens) noexcept;
+    void post_zigbee_device_unavailable(uint16_t short_addr) noexcept;
     bool post_zigbee_join_candidate(uint16_t short_addr, const core::DeviceId& device_id) noexcept;
     DeviceLocatorRegistry& device_locator_registry() noexcept { return device_locator_registry_; }
     // Looks up the DeviceId currently mapped to short_addr in the locator
@@ -235,6 +238,8 @@ private:
     void set_join_window_cache(bool open, uint16_t seconds_left) noexcept;
     bool try_tuya_translate(const ZigbeeRawAttributeReport& report, uint32_t now_ms) noexcept;
     void forget_short_addr(uint16_t short_addr) noexcept;
+    void note_device_heard(uint16_t short_addr) noexcept;
+    void note_device_doubt(uint16_t short_addr) noexcept;
     ReportingManager::OccupancyPolicy occupancy_policy() const noexcept;
     std::size_t release_due_occupancy() noexcept;
     bool try_execute_tuya_on_off(const core::CoreEffect& effect, bool* routed) noexcept;
@@ -326,6 +331,7 @@ private:
     StatePersistenceCoordinator state_persistence_coordinator_;
     ZigbeeLifecycleCoordinator zigbee_lifecycle_coordinator_;
     DeviceSetupCoordinator device_setup_coordinator_{};
+    DevicePresenceMonitor device_presence_monitor_{};
     DeviceDescriptorStore device_descriptor_store_{};
     DeviceNameStore device_name_store_{};
     DeviceLocatorRegistry device_locator_registry_{};

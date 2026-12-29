@@ -181,6 +181,25 @@ bool ZigbeeLifecycleCoordinator::handle_device_found(
     return runtime.push_event(event);  // if the queue is full, the next search finds it again
 }
 
+void ZigbeeLifecycleCoordinator::search_again(uint32_t now_ms) noexcept {
+    // Never later than planned: one device after another may get lost.
+    if (!search_scheduled_ || static_cast<int32_t>(next_search_ms_ - now_ms) > static_cast<int32_t>(kFirstSearchPauseMs)) {
+        next_search_ms_ = now_ms + kFirstSearchPauseMs;
+    }
+    search_scheduled_ = true;
+    search_pause_ms_ = kFirstSearchPauseMs;
+}
+
+bool ZigbeeLifecycleCoordinator::handle_device_back(ServiceRuntime& runtime, uint16_t short_addr) noexcept {
+    // Not checked against the state: the event that takes the device offline
+    // may still be in the queue, ahead of this one.
+    core::CoreEvent event{};
+    event.type = core::CoreEventType::kDeviceJoined;
+    event.device_id = runtime.resolve_device_id_for_short_addr(short_addr);
+    event.device_short_addr = short_addr;
+    return event.device_id.valid() && runtime.push_event(event);  // if the queue is full, the search finds it
+}
+
 void ZigbeeLifecycleCoordinator::maybe_auto_close_join_window_after_first_join(
     ServiceRuntime& runtime,
     uint16_t short_addr) noexcept {

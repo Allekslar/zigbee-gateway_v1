@@ -65,6 +65,11 @@ typedef struct {
     void (*on_device_left)(void* context, uint16_t short_addr, const uint8_t* ieee_addr);
     // A device answered hal_zigbee_find_device(). ieee_addr is never NULL here.
     void (*on_device_found)(void* context, uint16_t short_addr, const uint8_t* ieee_addr);
+    // The end of hal_zigbee_check_device(). always_listens is false for a
+    // device that sleeps, and when there was no answer.
+    void (*on_device_checked)(void* context, uint16_t short_addr, bool answered, bool always_listens);
+    // The stack could not deliver something. It may be a passing trouble.
+    void (*on_device_unavailable)(void* context, uint16_t short_addr);
     void (*on_attribute_report)(
         void* context,
         uint16_t short_addr,
@@ -161,6 +166,9 @@ hal_zigbee_status_t hal_zigbee_remove_device(uint16_t short_addr);
 // Only an answer is reported, through on_device_found. last_short_addr is used
 // when the stack does not remember the address of ieee_addr.
 hal_zigbee_status_t hal_zigbee_find_device(const uint8_t* ieee_addr, uint16_t last_short_addr);
+// Asks a device of the network whether it is there and whether it always
+// listens. Answered through on_device_checked, unless it returns an error.
+hal_zigbee_status_t hal_zigbee_check_device(uint16_t short_addr);
 hal_zigbee_status_t hal_zigbee_get_join_window_status(bool* open, uint16_t* seconds_left);
 bool hal_zigbee_is_network_formed(void);
 void hal_zigbee_poll(void);

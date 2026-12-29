@@ -146,7 +146,7 @@ bool DeviceManager::build_runtime_snapshot(
     RuntimeLockGuard guard(lock_);
     for (std::size_t i = 0; i < state.devices.size(); ++i) {
         const uint16_t short_addr = state.devices[i].short_addr;
-        if (short_addr == core::kUnknownDeviceShortAddr || short_addr == 0x0000U || !state.devices[i].online) {
+        if (short_addr == core::kUnknownDeviceShortAddr || short_addr == 0x0000U) {
             continue;
         }
 

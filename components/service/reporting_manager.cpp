@@ -174,6 +174,7 @@ ReportingManager::RuntimeActions ReportingManager::handle_event(const core::Core
         case core::CoreEventType::kCommandResultSuccess:
         case core::CoreEventType::kCommandResultTimeout:
         case core::CoreEventType::kCommandResultFailed:
+        case core::CoreEventType::kDeviceUnreachable:
         default:
             break;
     }

@@ -12,6 +12,7 @@ idf_component_register(
         "config_manager.cpp"
         "devices_api_snapshot_builder.cpp"
         "device_manager.cpp"
+        "device_presence_monitor.cpp"
         "device_setup_coordinator.cpp"
         "effect_executor.cpp"
         "read_model_coordinator.cpp"
