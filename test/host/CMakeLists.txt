@@ -38,6 +38,7 @@ set(SERVICE_SOURCES
     ../../components/service/config_manager.cpp
     ../../components/service/devices_api_snapshot_builder.cpp
     ../../components/service/device_manager.cpp
+    ../../components/service/device_presence_monitor.cpp
     ../../components/service/device_setup_coordinator.cpp
     ../../components/service/effect_executor.cpp
     ../../components/service/read_model_coordinator.cpp
@@ -192,6 +193,11 @@ add_executable(test_service_device_setup test_service_device_setup.cpp)
 target_link_libraries(test_service_device_setup PRIVATE service_host)
 zg_apply_component_compile_policy(test_service_device_setup)
 add_test(NAME test_service_device_setup COMMAND test_service_device_setup)
+
+add_executable(test_service_device_presence test_service_device_presence.cpp)
+target_link_libraries(test_service_device_presence PRIVATE service_host)
+zg_apply_component_compile_policy(test_service_device_presence)
+add_test(NAME test_service_device_presence COMMAND test_service_device_presence)
 
 add_executable(test_matter_endpoint_registry test_matter_endpoint_registry.cpp)
 target_link_libraries(test_matter_endpoint_registry PRIVATE service_host)

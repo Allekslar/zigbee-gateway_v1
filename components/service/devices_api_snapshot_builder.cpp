@@ -115,7 +115,8 @@ bool DevicesApiSnapshotBuilder::build(
         api_device.lqi = runtime_snapshot.lqi[i];
         api_device.has_rssi = runtime_snapshot.has_rssi[i];
         api_device.rssi_dbm = runtime_snapshot.rssi_dbm[i];
-        api_device.force_remove_ms_left = runtime_snapshot.force_remove_ms_left[i];
+        // Without a present address it would be about another device.
+        api_device.force_remove_ms_left = api_device.has_locator ? runtime_snapshot.force_remove_ms_left[i] : 0U;
         api_device.force_remove_armed = api_device.force_remove_ms_left > 0U;
 
         DeviceDescriptorEntry identity{};

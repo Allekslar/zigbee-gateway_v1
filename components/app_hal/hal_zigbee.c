@@ -2156,6 +2156,82 @@ hal_zigbee_status_t hal_zigbee_find_device(const uint8_t* ieee_addr, uint16_t la
 #endif
 }
 
+void hal_zigbee_notify_device_checked(uint16_t short_addr, bool answered, bool always_listens) {
+    if (s_callbacks.on_device_checked != 0) {
+        s_callbacks.on_device_checked(s_context, short_addr, answered, always_listens);
+    }
+}
+
+void hal_zigbee_notify_device_unavailable(uint16_t short_addr) {
+    if (s_callbacks.on_device_unavailable != 0) {
+        s_callbacks.on_device_unavailable(s_context, short_addr);
+    }
+}
+
+#if defined(ESP_PLATFORM) && HAL_ZIGBEE_HAS_ESP_ZB_SDK
+static void check_device_response_cb(
+    // The SDK gives the signature.
+    // cppcheck-suppress constParameterCallback
+    esp_zb_zdp_status_t zdo_status, uint16_t addr, esp_zb_af_node_desc_t* node_desc, void* user_ctx) {
+    (void)addr;  // not valid without an answer
+    static const uint8_t kReceiverOnWhenIdle = 0x08U;  // MAC capability flag
+    const uint16_t short_addr = (uint16_t)(uintptr_t)user_ctx;
+    const bool answered = zdo_status == ESP_ZB_ZDP_STATUS_SUCCESS && node_desc != NULL;
+    const bool always_listens = answered && (node_desc->mac_capability_flags & kReceiverOnWhenIdle) != 0U;
+    if (!answered) {
+        ESP_LOGI(
+            kTag, "No answer to a check short_addr=0x%04x status=0x%02x", (unsigned)short_addr, (unsigned)zdo_status);
+    }
+    hal_zigbee_notify_device_checked(short_addr, answered, always_listens);
+}
+#endif
+
+#ifndef ESP_PLATFORM
+static unsigned s_mock_check_requests = 0U;
+static uint16_t s_mock_check_short_addr = 0U;
+static bool s_mock_check_fails = false;
+
+unsigned hal_zigbee_test_check_requests(uint16_t* last_short_addr_out) {
+    if (last_short_addr_out != NULL) {
+        *last_short_addr_out = s_mock_check_short_addr;
+    }
+    return s_mock_check_requests;
+}
+
+void hal_zigbee_simulate_check_failure(bool fail) {
+    s_mock_check_fails = fail;
+}
+#endif
+
+hal_zigbee_status_t hal_zigbee_check_device(uint16_t short_addr) {
+    if (short_addr == 0x0000U || short_addr >= 0xFFF8U) {
+        return HAL_ZIGBEE_STATUS_INVALID_ARG;
+    }
+#ifdef ESP_PLATFORM
+#if HAL_ZIGBEE_HAS_ESP_ZB_SDK
+    if (!s_stack_started || !esp_zb_is_started()) {
+        return HAL_ZIGBEE_STATUS_NOT_STARTED;
+    }
+    if (!esp_zb_lock_acquire(pdMS_TO_TICKS(200))) {
+        return HAL_ZIGBEE_STATUS_ERR;
+    }
+    esp_zb_zdo_node_desc_req_param_t request = {.dst_nwk_addr = short_addr};
+    esp_zb_zdo_node_desc_req(&request, check_device_response_cb, (void*)(uintptr_t)short_addr);
+    esp_zb_lock_release();
+    return HAL_ZIGBEE_STATUS_OK;
+#else
+    return HAL_ZIGBEE_STATUS_NOT_LINKED;
+#endif
+#else
+    if (s_mock_check_fails) {
+        return HAL_ZIGBEE_STATUS_ERR;
+    }
+    ++s_mock_check_requests;
+    s_mock_check_short_addr = short_addr;
+    return HAL_ZIGBEE_STATUS_OK;
+#endif
+}
+
 bool hal_zigbee_is_network_formed(void) {
 #ifdef ESP_PLATFORM
 #if HAL_ZIGBEE_HAS_ESP_ZB_SDK
@@ -2406,9 +2482,9 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t* signal_s) {
                             "Device unavailable short_addr=0x%04x",
                             (unsigned)params->short_addr);
                         log_ieee_addr("Device unavailable ieee=", params->long_addr);
+                        // Not a leave, and it may pass: the service checks the device.
+                        hal_zigbee_notify_device_unavailable(params->short_addr);
                     }
-                    // Keep device in snapshot. "Unavailable" can be transient and
-                    // should not be treated as a definitive leave/removal.
                 }
             }
             return;

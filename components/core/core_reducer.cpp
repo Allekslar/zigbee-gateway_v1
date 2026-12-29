@@ -488,6 +488,16 @@ CoreReduceResult core_reduce(const CoreState& prev, const CoreEvent& event) noex
             }
             break;
 
+        case CoreEventType::kDeviceUnreachable: {
+            // Nothing to save: a device is offline after a restart anyway.
+            const int index = find_device_index(out.next, event.device_id, event.device_short_addr);
+            if (index >= 0 && out.next.devices[static_cast<std::size_t>(index)].online) {
+                out.next.devices[static_cast<std::size_t>(index)].online = false;
+                state_changed = true;
+            }
+            break;
+        }
+
         case CoreEventType::kUnknown:
         default:
             break;

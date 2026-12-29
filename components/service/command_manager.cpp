@@ -203,6 +203,13 @@ core::CoreError CommandManager::resolve_command_result(
     refresh_pending_commands_cache();
 
     const TrackedCommand* tracked = find_tracked_command(result.correlation_id);
+    if (tracked != nullptr && tracked->command.type == core::CoreCommandType::kSetDevicePower) {
+        if (result.type == core::CoreCommandResultType::kSuccess) {
+            runtime.note_device_heard(tracked->command.device_short_addr);
+        } else {
+            runtime.note_device_doubt(tracked->command.device_short_addr);
+        }
+    }
     if (tracked != nullptr && result.type == core::CoreCommandResultType::kSuccess && tracked->outdated &&
         !has_newer_power_command(*tracked)) {
         // Either only the answer was late, or the device obeyed the older
@@ -288,6 +295,9 @@ std::size_t CommandManager::process_timeouts(ServiceRuntime& runtime, uint32_t n
     for (std::size_t i = 0; i < expired; ++i) {
         const core::CoreEvent& timeout_event = timeout_events[i];
         TrackedCommand* tracked = find_tracked_command(timeout_event.correlation_id);
+        if (tracked != nullptr && tracked->command.type == core::CoreCommandType::kSetDevicePower) {
+            runtime.note_device_doubt(tracked->command.device_short_addr);
+        }
         if (tracked != nullptr && tracked->retries_left > 0) {
             --tracked->retries_left;
             tracked->command.issued_at_ms = now_ms;

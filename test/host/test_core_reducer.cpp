@@ -251,5 +251,24 @@ int main() {
     assert(device->reporting_state == core::CoreReportingState::kStale);
     assert(device->stale);
 
+    // A device that does not answer any more is kept, only offline.
+    {
+        core::CoreState known{};
+        core::CoreEvent join{};
+        join.type = core::CoreEventType::kDeviceJoined;
+        join.device_short_addr = 0x4321;
+        known = core::core_reduce(known, join).next;
+        core::CoreEvent gone{};
+        gone.type = core::CoreEventType::kDeviceUnreachable;
+        gone.device_short_addr = 0x4321;
+        const core::CoreReduceResult first = core::core_reduce(known, gone);
+        assert(!find_device(first.next, 0x4321)->online);
+        assert(first.next.device_count == 1 && first.next.revision == known.revision + 1U);
+        assert(first.effects.count == 0);
+        assert(core::core_reduce(first.next, gone).next.revision == first.next.revision);
+        gone.device_short_addr = 0x4322;
+        assert(core::core_reduce(known, gone).next.revision == known.revision);
+    }
+
     return 0;
 }
