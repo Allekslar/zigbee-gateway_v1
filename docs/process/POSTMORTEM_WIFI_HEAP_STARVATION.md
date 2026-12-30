@@ -4,7 +4,7 @@
 # Post-mortem: Wi-Fi association failure caused by `.bss` heap starvation
 
 **Date root-caused and fixed:** 2026-08-16
-**Hardware:** ESP32-C6 (QFN40) rev v0.2, factory base MAC `98:a3:16:9f:00:20`, Flash Encryption active in Development mode
+**Hardware:** ESP32-C6 (QFN40) rev v0.2, factory base MAC `02:00:00:aa:bb:cc` (example value), Flash Encryption active in Development mode
 **Affected profile:** production (`CONFIG_ZGW_PRODUCTION_PROFILE=y`) + Flash Encryption. Latent on every profile.
 **Symptom severity:** device unusable — Wi-Fi never associated, boot crash-looped 10–16 times per minute
 **Tracked in this repo as:** "Bug C" during the S6 certificate-rotation HIL round
@@ -330,7 +330,7 @@ and Zigbee can run together — flashed to the same board that had failed 0/19:
   crash-reboots per window)
 - coex firmware loaded, Wi-Fi connected, DHCP address obtained
 - **0 disconnects, 0 crashes**
-- mDNS advertising `https://zigbee-gateway-9f0020.local`
+- mDNS advertising `https://zigbee-gateway-aabbcc.local`
 - production HTTPS listener serving on port 443 from persisted encrypted TLS
   material
 

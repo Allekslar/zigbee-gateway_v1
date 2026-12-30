@@ -730,7 +730,7 @@ write_flash` command missing `--encrypt`).
 **Real hardware-in-the-loop update (2026-08-14, third HIL round -- positive
 path confirmed):** the fail-closed path above was only half the story. A
 real private CA + device leaf certificate (EC P-256, correct DNS SAN
-`zigbee-gateway-9f0020.local` and URI SAN `urn:zgw:98a3169f0020`, matching
+`zigbee-gateway-aabbcc.local` and URI SAN `urn:zgw:020000aabbcc`, matching
 this device's real, corrected `GatewayId` -- see Section 2.8's own HIL
 update) was generated and loaded into this device's encrypted NVS via a
 temporary provisioning hook exercising `service::tls_identity_set_*()`
@@ -816,9 +816,9 @@ branch actually compiles under the real target's `CONFIG_ZGW_PRODUCTION_PROFILE=
 **Real hardware-in-the-loop update (2026-08-14, second HIL round):** the
 suffix this section describes (`<last6-hex>` of the `GatewayId`) is only
 as correct as the `GatewayId` it's fed. Real boot logs on the connected
-ESP32-C6 consistently showed `zigbee-gateway-fffe9f` instead of the
-expected `zigbee-gateway-9f0020` (derived from this device's real factory
-base MAC `98:a3:16:9f:00:20`). Root cause: `hal_identity_get_factory_base_mac()`
+ESP32-C6 consistently showed `zigbee-gateway-fffeaa` instead of the
+expected `zigbee-gateway-aabbcc` (derived from this device's real factory
+base MAC `02:00:00:aa:bb:cc`). Root cause: `hal_identity_get_factory_base_mac()`
 (`components/app_hal/hal_identity.c`) called `esp_efuse_mac_get_default()`
 with only a 6-byte buffer, but that ESP-IDF function is documented to
 require 8 bytes on any `SOC_IEEE802154_SUPPORTED` target (ESP32-C6,
@@ -826,12 +826,12 @@ ESP32-H2) -- it writes a 6-byte MAC and then expands it in place to an
 8-byte IEEE 802.15.4 EUI-64 form, which for a 6-byte destination is a
 2-byte out-of-bounds stack write on every single boot, and also silently
 corrupts the value the caller reads back (the real trailing MAC bytes
-`9f:00:20` are replaced with the constant EUI-64 padding `ff:fe` plus
-one surviving byte, `9f`). Fixed by switching to
+`aa:bb:cc` are replaced with the constant EUI-64 padding `ff:fe` plus
+one surviving byte, `aa`). Fixed by switching to
 `esp_read_mac(out, ESP_MAC_EFUSE_FACTORY)`, which reads the identical
 eFuse field without ever performing the EUI-64 expansion. Confirmed
 fixed on real hardware: post-fix boot logs show
-`SSID=zigbee-gateway-9f0020` and `mDNS started: https://zigbee-gateway-9f0020.local`,
+`SSID=zigbee-gateway-aabbcc` and `mDNS started: https://zigbee-gateway-aabbcc.local`,
 matching the real base MAC. This also affects Section 2.10's URI SAN
 (`urn:zgw:<gateway_id>`), which was corrupted the same way before this
 fix. Full evidence: `implementation-evidence/HIL-gateway-id-factory-mac-corruption-fix.json`.
