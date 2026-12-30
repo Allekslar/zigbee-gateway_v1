@@ -11,14 +11,14 @@
     "ca": "EC P-256 (prime256v1) self-signed CA, CN='Zigbee Gateway HIL Dev CA', basicConstraints=critical,CA:true, keyUsage=critical,keyCertSign,cRLSign, 3650-day validity.",
     "device_leaf": {
       "key": "EC P-256 private key, distinct from the CA key.",
-      "subject_cn": "zigbee-gateway-9f0020.local",
-      "san_dns": "zigbee-gateway-9f0020.local",
-      "san_uri": "urn:zgw:98a3169f0020",
+      "subject_cn": "zigbee-gateway-aabbcc.local",
+      "san_dns": "zigbee-gateway-aabbcc.local",
+      "san_uri": "urn:zgw:020000aabbcc",
       "extensions": "basicConstraints=critical,CA:false; keyUsage=critical,digitalSignature,keyEncipherment; extendedKeyUsage=serverAuth",
       "validity_days": 825,
       "signed_by": "the CA above (openssl x509 -req -CA/-CAkey), a real one-hop chain."
     },
-    "san_derivation": "Both SAN values were computed from this exact connected device's real, now-corrected GatewayId (see HIL-gateway-id-factory-mac-corruption-fix.json): DNS SAN = service::build_gateway_mdns_host() + '.local' = 'zigbee-gateway-9f0020.local'; URI SAN = service::build_gateway_uri_san() = 'urn:zgw:98a3169f0020' -- both confirmed against the device's own real post-fix boot log, not assumed.",
+    "san_derivation": "Both SAN values were computed from this exact connected device's real, now-corrected GatewayId (see HIL-gateway-id-factory-mac-corruption-fix.json): DNS SAN = service::build_gateway_mdns_host() + '.local' = 'zigbee-gateway-aabbcc.local'; URI SAN = service::build_gateway_uri_san() = 'urn:zgw:020000aabbcc' -- both confirmed against the device's own real post-fix boot log, not assumed.",
     "local_verification_before_loading": [
       "openssl verify -CAfile ca_cert.pem device_cert.pem -> 'device_cert.pem: OK'",
       "openssl x509 -in device_cert.pem -noout -text SAN block confirmed exact DNS/URI values",

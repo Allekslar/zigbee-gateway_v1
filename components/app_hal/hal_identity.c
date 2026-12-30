@@ -39,9 +39,9 @@ int hal_identity_get_factory_base_mac(uint8_t* out) {
     // HAL_IDENTITY_BASE_MAC_LEN==6 buffer here overran it by 2 bytes and
     // silently corrupted the "factory base MAC" this function promises --
     // confirmed on real ESP32-C6 hardware (2026-08-14 HIL session): every
-    // boot computed GatewayId low bytes as ff:fe:9f (the EUI-64 padding
+    // boot computed GatewayId low bytes as ff:fe:aa (the EUI-64 padding
     // plus one surviving real byte) instead of the true base MAC's real
-    // 9f:00:20, so every derived name (provisioning AP SSID, production
+    // aa:bb:cc, so every derived name (provisioning AP SSID, production
     // mDNS host) used the wrong, low-entropy suffix. esp_read_mac() with
     // ESP_MAC_EFUSE_FACTORY reads the exact same eFuse field but always
     // into a plain 6-byte MAC-48, with no IEEE802154 expansion -- see
