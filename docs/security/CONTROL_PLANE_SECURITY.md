@@ -1581,7 +1581,8 @@ already-computed validation outcome, matching `commissioning_window.hpp`'s
 own explicit-`now_ms` precedent) -- confirms in place on success, or
 rolls back to the complement slot on failure, always leaving confirmation
 resolved (never left pending). `cert_rotation_confirm_pending(dns_san,
-uri_san)`: the real entry point, re-reads the active slot's own material
+uri_san, scratch)`: the real entry point, re-reads the active slot's own material
+into `scratch`, which the caller allocates for the start of the listener and wipes,
 and re-validates via `hal_tls_validate_certificate()` (ESP_PLATFORM-only,
 fails closed unconditionally on host -- same boundary Section 2.10's own
 validator already established) before delegating to the pure core above.

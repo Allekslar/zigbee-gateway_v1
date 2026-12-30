@@ -59,6 +59,14 @@ enum class TlsCertificateSlot : uint8_t {
 // range tables).
 constexpr uint32_t kTlsCertOrKeyMaxBytes = 4096U;
 
+// Room for reading one whole TLS identity. Too big for a task stack, and only needed while the
+// identity is checked, so the caller allocates it for that time and wipes the key afterwards.
+struct TlsIdentityScratch {
+    uint8_t cert[kTlsCertOrKeyMaxBytes];
+    uint8_t key[kTlsCertOrKeyMaxBytes];
+    uint8_t ca[kTlsCertOrKeyMaxBytes];
+};
+
 // Private key / certificate, per slot. DER or PEM bytes -- this module has
 // no opinion on encoding, it only stores whatever bytes the (not yet
 // implemented) S6 consumer provides.

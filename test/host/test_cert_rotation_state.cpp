@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 Alex.K. */
 
 #include <cassert>
+#include <cstring>
 
 #include "cert_rotation_state.hpp"
 #include "hal_security_state_test.h"
@@ -209,8 +210,8 @@ int main() {
     // cert_rotation_confirm_pending() real entry point: on host,
     // hal_tls_validate_certificate() always fails closed (no real
     // mbedtls available -- see hal_tls_certificate_validator.h's own
-    // header comment), and no TLS material was ever written to the
-    // active slot in this test either, so this must always roll back --
+    // header comment), and the material written here is not a real
+    // certificate either, so this must always roll back --
     // the "failure/rollback path is host-tested for real, the success
     // path needs a real idf.py build" split this project applies
     // everywhere real X.509 logic is involved.
@@ -223,9 +224,23 @@ int main() {
             service::cert_rotation_activate(service::TlsCertificateSlot::kNext) ==
             service::CertRotationActivateResult::kActivated);
 
+        // The active slot's material is read into the caller's memory, which
+        // the caller wipes and frees.
+        const uint8_t cert[] = "certificate";
+        const uint8_t key[] = "private key";
         assert(
-            service::cert_rotation_confirm_pending("zigbee-gateway-abcdef.local", "urn:zgw:abcdef123456") ==
+            service::tls_identity_set_certificate(service::TlsCertificateSlot::kNext, cert, sizeof(cert)) ==
+            service::SecureStorageWriteResult::kWritten);
+        assert(
+            service::tls_identity_set_private_key(service::TlsCertificateSlot::kNext, key, sizeof(key)) ==
+            service::SecureStorageWriteResult::kWritten);
+        static service::TlsIdentityScratch scratch{};
+        assert(
+            service::cert_rotation_confirm_pending(
+                "zigbee-gateway-abcdef.local", "urn:zgw:abcdef123456", scratch) ==
             service::CertRotationConfirmResult::kRolledBack);
+        assert(std::memcmp(scratch.cert, cert, sizeof(cert)) == 0);
+        assert(std::memcmp(scratch.key, key, sizeof(key)) == 0);
         assert(service::cert_rotation_active_slot_for_listener_start() == service::TlsCertificateSlot::kCurrent);
     }
 

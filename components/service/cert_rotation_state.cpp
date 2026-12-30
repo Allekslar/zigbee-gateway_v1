@@ -132,7 +132,7 @@ CertRotationConfirmResult cert_rotation_confirm_pending_with_result(bool candida
 }
 
 CertRotationConfirmResult cert_rotation_confirm_pending(
-    const char* expected_dns_san, const char* expected_uri_san) noexcept {
+    const char* expected_dns_san, const char* expected_uri_san, TlsIdentityScratch& scratch) noexcept {
     CertRotationState state{};
     const SecureStorageStatus status = get_cert_rotation_state(&state);
     if (status == SecureStorageStatus::kNotProvisioned) {
@@ -145,27 +145,16 @@ CertRotationConfirmResult cert_rotation_confirm_pending(
         return CertRotationConfirmResult::kNotRequired;
     }
 
-    // `static`, not stack-local: three kTlsCertOrKeyMaxBytes (4096-byte)
-    // buffers -- 12KB total -- matches web_server.cpp's own
-    // start_production_https() precedent exactly (a real "Guru
-    // Meditation Error: Stack protection fault" was observed on real
-    // ESP32-C6 hardware the first time that function actually ran with
-    // equivalent buffers as stack locals). This function is called from
-    // the same "main" task context (WebServer::start(), once per boot),
-    // so the identical hazard applies here.
-    static uint8_t s_cert_bytes[kTlsCertOrKeyMaxBytes];
-    static uint8_t s_key_bytes[kTlsCertOrKeyMaxBytes];
-    static uint8_t s_ca_bytes[kTlsCertOrKeyMaxBytes];
     uint32_t cert_len = 0U;
     uint32_t key_len = 0U;
     uint32_t ca_len = 0U;
 
     const bool material_readable =
-        tls_identity_get_certificate(state.active_slot, s_cert_bytes, sizeof(s_cert_bytes), &cert_len) ==
+        tls_identity_get_certificate(state.active_slot, scratch.cert, sizeof(scratch.cert), &cert_len) ==
             SecureStorageStatus::kAvailable &&
-        tls_identity_get_private_key(state.active_slot, s_key_bytes, sizeof(s_key_bytes), &key_len) ==
+        tls_identity_get_private_key(state.active_slot, scratch.key, sizeof(scratch.key), &key_len) ==
             SecureStorageStatus::kAvailable &&
-        tls_identity_get_product_ca(s_ca_bytes, sizeof(s_ca_bytes), &ca_len) == SecureStorageStatus::kAvailable;
+        tls_identity_get_product_ca(scratch.ca, sizeof(scratch.ca), &ca_len) == SecureStorageStatus::kAvailable;
 
     // An unreadable active slot is treated the same as a failed
     // validation (fail closed) -- rolls back to the previously confirmed
@@ -173,7 +162,7 @@ CertRotationConfirmResult cert_rotation_confirm_pending(
     // forever.
     const bool candidate_still_valid =
         material_readable && hal_tls_validate_certificate(
-                                  s_cert_bytes, cert_len, s_key_bytes, key_len, s_ca_bytes, ca_len,
+                                  scratch.cert, cert_len, scratch.key, key_len, scratch.ca, ca_len,
                                   expected_dns_san, expected_uri_san) == HAL_TLS_CERT_VALIDATION_VALID;
 
     return cert_rotation_confirm_pending_with_result(candidate_still_valid);
