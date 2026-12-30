@@ -7,12 +7,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include "esp_http_server.h"
 #include "esp_https_server.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "mbedtls/platform_util.h"
 #include "cert_rotation_state.hpp"
 #include "gateway_id.hpp"
 #include "hal_button.h"
@@ -25,6 +27,7 @@
 #endif
 
 #include "log_tags.h"
+#include "web_handler_common.hpp"
 #include "web_routes.hpp"
 
 // Plan S6 "HTTPS and sessions" #7: "Replace production `httpd_start` with
@@ -93,12 +96,6 @@ namespace {
 
 constexpr const char* kTag = LOG_TAG_WEB_SERVER;
 
-// service::kTlsCertOrKeyMaxBytes (tls_provisioning_storage_port.hpp) is
-// the single source of truth for this bound -- plan #12's cert rotation
-// route/state machine need the identical value, so it no longer lives
-// only here as a private literal.
-constexpr uint32_t kMaxCertOrKeyBytes = service::kTlsCertOrKeyMaxBytes;
-
 constexpr uint16_t kRequestRecvWaitSeconds = 5U;
 
 httpd_config_t build_base_httpd_config() noexcept {
@@ -141,7 +138,7 @@ httpd_config_t build_base_httpd_config() noexcept {
     // trading socket starvation for heap starvation. 6 is the measured
     // point where a browser's parallelism fits and TLS sessions still get
     // their buffers.
-    config.max_open_sockets = 6;
+    config.max_open_sockets = kMaxOpenSockets;
     config.backlog_conn = 8;
     // Devices/network snapshots grew after Phase 3 (OTA + Tuya identity
     // fields), so the 12KB HTTPD stack is no longer sufficient under real
@@ -237,8 +234,12 @@ void physical_presence_button_poll_callback(void* arg) {
 constexpr uint16_t kHandshakeRecvWaitSeconds = 1U;
 constexpr uint32_t kHandshakeTimeoutMs = 2500U;
 
+const service::ServiceRuntimeApi* s_runtime = nullptr;
+
 // Called by esp_https_server after a successful handshake.
-esp_err_t restore_request_recv_wait(httpd_handle_t, int sockfd) {
+esp_err_t on_connection_opened(httpd_handle_t handle, int sockfd) {
+    note_connection_opened(handle, sockfd, s_runtime != nullptr && s_runtime->is_ota_in_progress());
+
     timeval wait{};
     wait.tv_sec = kRequestRecvWaitSeconds;
     if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait)) != 0) {
@@ -247,25 +248,31 @@ esp_err_t restore_request_recv_wait(httpd_handle_t, int sockfd) {
     return ESP_OK;
 }
 
+// Owns the memory for the TLS identity while the listener starts and wipes it before giving it back.
+struct TlsIdentityOwner {
+    service::TlsIdentityScratch* p{
+        static_cast<service::TlsIdentityScratch*>(calloc(1U, sizeof(service::TlsIdentityScratch)))};
+    ~TlsIdentityOwner() {
+        if (p != nullptr) {
+            mbedtls_platform_zeroize(p, sizeof(*p));
+            free(p);
+        }
+    }
+    TlsIdentityOwner() = default;
+    TlsIdentityOwner(const TlsIdentityOwner&) = delete;
+    TlsIdentityOwner& operator=(const TlsIdentityOwner&) = delete;
+};
+
 bool start_production_https(const common::GatewayId& gateway_id, httpd_handle_t* out_handle) noexcept {
-    // `static`, not stack-local: three kMaxCertOrKeyBytes (4096-byte)
-    // buffers -- 12KB total -- as ordinary locals overflowed the calling
-    // task's stack (the "main" task app_main() runs on, only ~4KB of its
-    // own budget), a real "Guru Meditation Error: Stack protection
-    // fault" observed on real ESP32-C6 hardware the first time this
-    // function ever actually ran (every prior verification of this
-    // function was compile-and-link only -- see this sub-slice's own
-    // evidence file). `static` is additionally required for
-    // *correctness*, not just stack safety: `config.servercert`/
-    // `config.prvtkey_pem` below are raw pointers into these buffers,
-    // and httpd_ssl_start()/esp_https_server's own internal handling of
-    // them was not confirmed (via recon) to make a durable copy the way
-    // mbedtls_x509_crt_parse() does -- these buffers must remain valid
-    // for as long as the HTTPS listener itself runs, not just for this
-    // function's own call. Safe as `static` here because
-    // start_production_https() has exactly one call site
-    // (WebServer::start(), itself called exactly once from app_main() on
-    // the "main" task at boot).
+    // 12 KB: too much for the stack of the "main" task, and kept for good (`static`) it left too
+    // little memory for an update over the air. httpd_ssl_start() copies the certificate and the
+    // key, so this is needed only until it returns.
+    TlsIdentityOwner identity;
+    if (identity.p == nullptr) {
+        ESP_LOGE(kTag, "Production HTTPS listener: no memory to read the certificate -- refusing to start");
+        return false;
+    }
+
     // Plan #10/#11: chain-to-CA, exact DNS SAN (production mDNS host +
     // ".local" -- build_gateway_mdns_host() alone does not include the
     // suffix, hal_mdns.h's own mdns_hostname_set() appends it separately)
@@ -294,37 +301,34 @@ bool start_production_https(const common::GatewayId& gateway_id, httpd_handle_t*
     // rotated -- which is every device today, since nothing yet calls
     // cert_rotation_activate() for real (see cert_rotation_state.hpp's
     // own header comment on this sub-slice's scope).
-    (void)service::cert_rotation_confirm_pending(dns_san, uri_san);
+    (void)service::cert_rotation_confirm_pending(dns_san, uri_san, *identity.p);
     const service::TlsCertificateSlot active_slot = service::cert_rotation_active_slot_for_listener_start();
 
-    static uint8_t s_cert_bytes[kMaxCertOrKeyBytes];
     uint32_t cert_len = 0U;
-    if (service::tls_identity_get_certificate(active_slot, s_cert_bytes, sizeof(s_cert_bytes), &cert_len) !=
+    if (service::tls_identity_get_certificate(active_slot, identity.p->cert, sizeof(identity.p->cert), &cert_len) !=
         service::SecureStorageStatus::kAvailable) {
         ESP_LOGE(
             kTag, "Production HTTPS listener: active-slot certificate unavailable -- refusing to start (fail closed)");
         return false;
     }
 
-    static uint8_t s_key_bytes[kMaxCertOrKeyBytes];
     uint32_t key_len = 0U;
-    if (service::tls_identity_get_private_key(active_slot, s_key_bytes, sizeof(s_key_bytes), &key_len) !=
+    if (service::tls_identity_get_private_key(active_slot, identity.p->key, sizeof(identity.p->key), &key_len) !=
         service::SecureStorageStatus::kAvailable) {
         ESP_LOGE(
             kTag, "Production HTTPS listener: active-slot private key unavailable -- refusing to start (fail closed)");
         return false;
     }
 
-    static uint8_t s_ca_bytes[kMaxCertOrKeyBytes];
     uint32_t ca_len = 0U;
-    if (service::tls_identity_get_product_ca(s_ca_bytes, sizeof(s_ca_bytes), &ca_len) !=
+    if (service::tls_identity_get_product_ca(identity.p->ca, sizeof(identity.p->ca), &ca_len) !=
         service::SecureStorageStatus::kAvailable) {
         ESP_LOGE(kTag, "Production HTTPS listener: product CA unavailable -- refusing to start (fail closed)");
         return false;
     }
 
     const hal_tls_cert_validation_result_t validation = hal_tls_validate_certificate(
-        s_cert_bytes, cert_len, s_key_bytes, key_len, s_ca_bytes, ca_len, dns_san, uri_san);
+        identity.p->cert, cert_len, identity.p->key, key_len, identity.p->ca, ca_len, dns_san, uri_san);
     if (validation != HAL_TLS_CERT_VALIDATION_VALID) {
         ESP_LOGE(
             kTag, "Production HTTPS listener: certificate validation failed (result=%u) -- refusing to start "
@@ -336,12 +340,12 @@ bool start_production_https(const common::GatewayId& gateway_id, httpd_handle_t*
     httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
     config.httpd = build_base_httpd_config();
     config.httpd.recv_wait_timeout = kHandshakeRecvWaitSeconds;
-    config.httpd.open_fn = &restore_request_recv_wait;
+    config.httpd.open_fn = &on_connection_opened;
     config.tls_handshake_timeout_ms = kHandshakeTimeoutMs;
     config.transport_mode = HTTPD_SSL_TRANSPORT_SECURE;
-    config.servercert = s_cert_bytes;
+    config.servercert = identity.p->cert;
     config.servercert_len = cert_len;
-    config.prvtkey_pem = s_key_bytes;
+    config.prvtkey_pem = identity.p->key;
     config.prvtkey_len = key_len;
     ESP_LOGI(
         kTag, "Starting production HTTPS server stack_size=%u max_uri_handlers=%u", config.httpd.stack_size,
@@ -399,6 +403,7 @@ bool WebServer::start() noexcept {
     httpd_handle_t handle = nullptr;
 #if defined(CONFIG_ZGW_PRODUCTION_PROFILE) && CONFIG_ZGW_PRODUCTION_PROFILE
     using_https_ = true;
+    s_runtime = runtime_;
     if (!start_production_https(runtime_->gateway_id(), &handle)) {
         return false;
     }
@@ -447,9 +452,7 @@ bool WebServer::start() noexcept {
     // missing button poller degrades to "that one feature never works"
     // rather than "the production listener never starts". `static`, not
     // stack-local: WebServer::start() has exactly one call site (app_main(),
-    // once at boot, same precedent start_production_https()'s own static
-    // buffers above already rely on), and esp_timer_create() itself
-    // requires the handle to remain valid for the timer's whole lifetime.
+    // once at boot), and esp_timer_create() itself requires the handle to remain valid for the timer's whole lifetime.
     static esp_timer_handle_t s_button_poll_timer = nullptr;
     const esp_timer_create_args_t button_timer_args = {
         &physical_presence_button_poll_callback, &physical_presence_, ESP_TIMER_TASK, kButtonTimerName, false};

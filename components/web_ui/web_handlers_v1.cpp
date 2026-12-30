@@ -622,6 +622,7 @@ esp_err_t ota_operations_post_handler_v1(httpd_req_t* req) {
     if (submit_status != service::OtaSubmitStatus::kAccepted) {
         return send_api_v1_error(req, map_ota_submit_error_v1(submit_status));
     }
+    close_other_connections(req);
     return send_api_v1_accepted(req, request.request_id);
 }
 

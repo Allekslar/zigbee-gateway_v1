@@ -49,6 +49,8 @@ typedef struct {
     const char* mock_csrf_header;     // raw "X-CSRF-Token:" value
     const char* mock_origin_header;   // raw "Origin:" value
     uint64_t mock_client_id;          // stands in for the peer address
+    void* handle;                     // the server, as in the real httpd_req_t
+    int mock_sockfd;
 } httpd_req_t;
 
 typedef esp_err_t (*httpd_handler_t)(httpd_req_t *r);
@@ -76,6 +78,11 @@ esp_err_t httpd_query_key_value(const char *qry, const char *key, char *val, siz
 esp_err_t httpd_req_get_cookie_val(const httpd_req_t *req, const char *cookie_name, char *val, size_t *val_size);
 esp_err_t httpd_req_get_hdr_value_str(const httpd_req_t *r, const char *field, char *val, size_t val_size);
 esp_err_t httpd_resp_set_hdr(httpd_req_t *r, const char *field, const char *value);
+int httpd_req_to_sockfd(httpd_req_t *r);
+esp_err_t httpd_get_client_list(httpd_handle_t handle, size_t *fds, int *client_fds);
+esp_err_t httpd_sess_trigger_close(httpd_handle_t handle, int sockfd);
+// Open connections of the simulated server; a closed one becomes -1.
+extern int mock_httpd_connections[6];
 #ifdef __cplusplus
 }
 #endif
@@ -86,6 +93,7 @@ esp_err_t httpd_resp_set_hdr(httpd_req_t *r, const char *field, const char *valu
 namespace web_ui {
 
 constexpr std::size_t kMaxRequestBodyBytes = 256;
+constexpr uint8_t kMaxOpenSockets = 6U;
 
 bool read_request_body(httpd_req_t* req, char* body, std::size_t body_capacity) noexcept;
 bool find_json_u32_field(const char* body, const char* key, uint32_t* out) noexcept;
@@ -99,5 +107,12 @@ bool find_json_string_field(const char* body, const char* key, char* out, std::s
 void escape_json_text(const char* text, char* out, std::size_t out_capacity) noexcept;
 uint32_t allocate_correlation_id(WebRouteContext* context) noexcept;
 esp_err_t send_json_error(httpd_req_t* req, const char* status, const char* message) noexcept;
+
+// Every web connection takes memory that an update needs for its download. When an update starts,
+// all connections but the one that asked for it are closed; while it runs, only the two newest
+// stay. A browser opens a closed connection again when it needs it. Both run in the web server's
+// task; a connection is closed after the request in progress is answered.
+void close_other_connections(httpd_req_t* req) noexcept;
+void note_connection_opened(httpd_handle_t handle, int connection, bool update_running) noexcept;
 
 }  // namespace web_ui

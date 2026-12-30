@@ -148,6 +148,7 @@ public:
     bool build_network_api_snapshot(NetworkApiSnapshot* out) const noexcept override;
     bool build_config_api_snapshot(ConfigApiSnapshot* out) const noexcept override;
     bool build_ota_api_snapshot(OtaApiSnapshot* out) const noexcept override;
+    bool is_ota_in_progress() const noexcept override;
     bool build_rcp_update_api_snapshot(RcpUpdateApiSnapshot* out) const noexcept override;
     bool build_mqtt_bridge_snapshot(MqttBridgeSnapshot* out) const noexcept override;
     bool build_matter_bridge_snapshot(MatterBridgeSnapshot* out) const noexcept override;

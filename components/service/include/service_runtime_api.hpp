@@ -498,6 +498,7 @@ public:
     virtual bool build_network_api_snapshot(NetworkApiSnapshot* out) const noexcept = 0;
     virtual bool build_config_api_snapshot(ConfigApiSnapshot* out) const noexcept = 0;
     virtual bool build_ota_api_snapshot(OtaApiSnapshot* out) const noexcept = 0;
+    virtual bool is_ota_in_progress() const noexcept = 0;
     virtual bool build_rcp_update_api_snapshot(RcpUpdateApiSnapshot* out) const noexcept = 0;
     virtual bool build_mqtt_bridge_snapshot(MqttBridgeSnapshot* out) const noexcept = 0;
     virtual bool build_matter_bridge_snapshot(MatterBridgeSnapshot* out) const noexcept override = 0;

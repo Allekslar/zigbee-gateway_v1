@@ -336,7 +336,68 @@ extern "C" esp_err_t httpd_req_get_hdr_value_str(const httpd_req_t* r, const cha
     val[source_len] = '\0';
     return ESP_OK;
 }
+
+extern "C" {
+int mock_httpd_connections[6] = {-1, -1, -1, -1, -1, -1};
+}
+
+extern "C" int httpd_req_to_sockfd(httpd_req_t* r) {
+    return r->mock_sockfd;
+}
+
+extern "C" esp_err_t httpd_get_client_list(httpd_handle_t, size_t* fds, int* client_fds) {
+    size_t count = 0U;
+    for (const int connection : mock_httpd_connections) {
+        if (connection != -1) {
+            client_fds[count++] = connection;
+        }
+    }
+    *fds = count;
+    return ESP_OK;
+}
+
+extern "C" esp_err_t httpd_sess_trigger_close(httpd_handle_t, int sockfd) {
+    for (int& connection : mock_httpd_connections) {
+        if (connection == sockfd) {
+            connection = -1;
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_NOT_FOUND;
+}
 #endif  // !ESP_PLATFORM
+
+namespace {
+
+int s_newest_connection = -1;
+
+void close_connections_except(httpd_handle_t handle, int keep, int keep_too) noexcept {
+    int connections[kMaxOpenSockets]{};
+    size_t count = kMaxOpenSockets;
+    if (httpd_get_client_list(handle, &count, connections) != ESP_OK) {
+        return;
+    }
+    for (size_t i = 0U; i < count; ++i) {
+        if (connections[i] != keep && connections[i] != keep_too) {
+            (void)httpd_sess_trigger_close(handle, connections[i]);
+        }
+    }
+}
+
+}  // namespace
+
+void close_other_connections(httpd_req_t* req) noexcept {
+    const int connection = httpd_req_to_sockfd(req);
+    close_connections_except(req->handle, connection, connection);
+    s_newest_connection = connection;
+}
+
+void note_connection_opened(httpd_handle_t handle, int connection, bool update_running) noexcept {
+    if (update_running) {
+        close_connections_except(handle, connection, s_newest_connection);
+    }
+    s_newest_connection = connection;
+}
 
 uint32_t allocate_correlation_id(WebRouteContext* context) noexcept {
     if (context == nullptr || context->next_correlation_id == nullptr) {

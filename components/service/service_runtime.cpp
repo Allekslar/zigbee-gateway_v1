@@ -1294,6 +1294,10 @@ bool ServiceRuntime::build_ota_api_snapshot(OtaApiSnapshot* out) const noexcept 
     return ota_manager_.build_api_snapshot(out);
 }
 
+bool ServiceRuntime::is_ota_in_progress() const noexcept {
+    return ota_manager_.has_pending_or_busy();
+}
+
 bool ServiceRuntime::build_rcp_update_api_snapshot(RcpUpdateApiSnapshot* out) const noexcept {
     return rcp_update_manager_.build_api_snapshot(out);
 }

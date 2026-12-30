@@ -321,6 +321,8 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
         return send_json_error(req, ota_submit_http_status(submit_status), ota_submit_error_message(submit_status));
     }
 
+    close_other_connections(req);
+
     char response[160]{};
     const int written = std::snprintf(
         response,

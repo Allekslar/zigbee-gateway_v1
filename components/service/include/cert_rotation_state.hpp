@@ -159,8 +159,9 @@ CertRotationConfirmResult cert_rotation_confirm_pending_with_result(bool candida
 // cert_rotation_confirm_pending_with_result() with the real outcome. A
 // storage read failure for the active slot's own material is treated as
 // "not still valid" (fail closed, same as any other unreadable-slot
-// case in this project).
+// case in this project). `scratch` is overwritten; it holds the private key
+// afterwards, so the caller must wipe it.
 CertRotationConfirmResult cert_rotation_confirm_pending(
-    const char* expected_dns_san, const char* expected_uri_san) noexcept;
+    const char* expected_dns_san, const char* expected_uri_san, TlsIdentityScratch& scratch) noexcept;
 
 }  // namespace service

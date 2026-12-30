@@ -503,16 +503,7 @@ esp_err_t certificates_operations_post_handler_v1(httpd_req_t* req) {
         return ESP_FAIL;
     }
 
-    // `static`, not stack-local: matches web_server.cpp's own
-    // start_production_https() precedent exactly -- these buffers (2x
-    // hex text + 2x decoded bytes, up to kTlsCertOrKeyMaxBytes*2+1 and
-    // kTlsCertOrKeyMaxBytes each) are far too large for the httpd worker
-    // task's own stack budget as ordinary locals, the same real "Guru
-    // Meditation Error" class of bug that precedent's own comment
-    // documents. Safe as `static` here for the same reason: this
-    // project's single httpd worker task dispatches every registered
-    // handler serially, never concurrently (session_store.hpp's own
-    // established assumption).
+    // Far too large for the httpd worker task's stack.
     // Heap-scoped for the duration of this request, NOT `static`. As plain
     // `static` these six buffers were ~45KB of permanently reserved .bss --
     // the single largest contributor to libweb_ui.a's own ~57KB .bss -- for
