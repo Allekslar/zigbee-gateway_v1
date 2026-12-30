@@ -42,8 +42,8 @@ scripts/run_gateway_zigbee_smoke.sh
 MQTT broker HIL smoke:
 
 ```bash
-MQTT_HOST=192.168.178.65 \
-GW_BASE_URL=http://192.168.178.171 \
+MQTT_HOST=<mqtt-host> \
+GW_BASE_URL=http://<gateway> \
 MQTT_USER=... \
 MQTT_PASS=... \
 scripts/run_gateway_mqtt_hil_smoke.sh
@@ -52,7 +52,7 @@ scripts/run_gateway_mqtt_hil_smoke.sh
 Matter bridge runtime HIL smoke:
 
 ```bash
-GW_BASE_URL=http://192.168.178.171 \
+GW_BASE_URL=http://<gateway> \
 JOIN_SECONDS=30 \
 MATTER_LOOP_CYCLES=2 \
 POWER_READY_SEC=30 \
@@ -63,7 +63,7 @@ scripts/run_gateway_matter_hil_smoke.sh
 Useful environment variables:
 
 ```bash
-GW_BASE_URL=http://192.168.178.171 \
+GW_BASE_URL=http://<gateway> \
 JOIN_SECONDS=30 \
 POWER_READY_SEC=30 \
 POWER_RETRY_SEC=3 \
@@ -73,8 +73,8 @@ scripts/run_gateway_zigbee_smoke.sh
 Useful environment variables for MQTT broker smoke:
 
 ```bash
-GW_BASE_URL=http://192.168.178.171 \
-MQTT_HOST=192.168.178.65 \
+GW_BASE_URL=http://<gateway> \
+MQTT_HOST=<mqtt-host> \
 MQTT_PORT=1883 \
 MQTT_USER=... \
 MQTT_PASS=... \
@@ -90,7 +90,7 @@ scripts/run_gateway_mqtt_hil_smoke.sh
 Useful environment variables for Matter bridge runtime smoke:
 
 ```bash
-GW_BASE_URL=http://192.168.178.171 \
+GW_BASE_URL=http://<gateway> \
 JOIN_SECONDS=30 \
 MATTER_LOOP_CYCLES=2 \
 POWER_READY_SEC=30 \
@@ -280,7 +280,7 @@ Staging `tampered-signature` runs after `success` because it only tests API-leve
 ### Running the smoke test
 
 ```bash
-GATEWAY_BASE_URL=http://192.168.178.171 \
+GATEWAY_BASE_URL=http://<gateway> \
 OTA_URL="https://<WINDOWS_LAN_IP>:8443/staging/ota-hil-b/zigbee_gateway.bin" \
 EXPECTED_VERSION=ota-hil-b \
 OTA_POLL_TIMEOUT_SEC=180 \
@@ -292,7 +292,7 @@ bash scripts/run_gateway_ota_hil_smoke.sh
 
 ```bash
 # Success scenario
-GATEWAY_BASE_URL=http://192.168.178.171 \
+GATEWAY_BASE_URL=http://<gateway> \
 OTA_MANIFEST_PATH=dist/ota/staging/ota-hil-b/ota-manifest.json \
 SCENARIO=success \
 LOG_PATH=gateway-ota-signoff.log \
@@ -301,7 +301,7 @@ REBOOT_TIMEOUT_SEC=120 \
 bash scripts/run_gateway_ota_staging_hil.sh
 
 # Tampered-signature rejection (no reflash needed after success)
-GATEWAY_BASE_URL=http://192.168.178.171 \
+GATEWAY_BASE_URL=http://<gateway> \
 OTA_MANIFEST_PATH=dist/ota/staging/ota-hil-b/ota-manifest.json \
 SCENARIO=tampered-signature \
 LOG_PATH=gateway-ota-signoff.log \
