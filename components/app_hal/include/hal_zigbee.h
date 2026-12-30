@@ -50,9 +50,26 @@ typedef struct {
     uint8_t value_len;
 } hal_zigbee_read_attr_result_t;
 
+// Length in bytes of a Zigbee IEEE/EUI-64 address as carried across the HAL
+// boundary. Byte order matches whatever the underlying stack (or, on host
+// builds, the test-supplied mock) provides; callers normalize to canonical
+// order when constructing a core::DeviceId (FD-01/FD-02).
+#define HAL_ZIGBEE_IEEE_ADDR_LEN 8
+
 typedef struct {
-    void (*on_device_joined)(void* context, uint16_t short_addr);
-    void (*on_device_left)(void* context, uint16_t short_addr);
+    // ieee_addr is NULL when the stack/mock cannot supply a resolved EUI-64
+    // for this event (identity remains unresolved for this occurrence); when
+    // non-NULL it points to exactly HAL_ZIGBEE_IEEE_ADDR_LEN bytes, valid
+    // only for the duration of the callback.
+    void (*on_device_joined)(void* context, uint16_t short_addr, const uint8_t* ieee_addr);
+    void (*on_device_left)(void* context, uint16_t short_addr, const uint8_t* ieee_addr);
+    // A device answered hal_zigbee_find_device(). ieee_addr is never NULL here.
+    void (*on_device_found)(void* context, uint16_t short_addr, const uint8_t* ieee_addr);
+    // The end of hal_zigbee_check_device(). always_listens is false for a
+    // device that sleeps, and when there was no answer.
+    void (*on_device_checked)(void* context, uint16_t short_addr, bool answered, bool always_listens);
+    // The stack could not deliver something. It may be a passing trouble.
+    void (*on_device_unavailable)(void* context, uint16_t short_addr);
     void (*on_attribute_report)(
         void* context,
         uint16_t short_addr,
@@ -62,6 +79,15 @@ typedef struct {
         uint32_t value_u32);
     void (*on_attribute_report_raw)(void* context, const hal_zigbee_raw_attribute_report_t* report);
     void (*on_command_result)(void* context, uint32_t correlation_id, hal_zigbee_result_t result);
+    // Once for each endpoint found by an interview, before on_interview_result.
+    // server_clusters may be unaligned and is valid only during the callback.
+    void (*on_device_endpoint)(
+        void* context,
+        uint32_t correlation_id,
+        uint16_t short_addr,
+        uint8_t endpoint,
+        const uint16_t* server_clusters,
+        uint8_t server_cluster_count);
     void (*on_interview_result)(
         void* context,
         uint32_t correlation_id,
@@ -104,6 +130,11 @@ hal_zigbee_status_t hal_zigbee_send_tuya_dp(
     uint8_t dp_type,
     const uint8_t* dp_value,
     uint8_t dp_value_len);
+// The requests below are answered through the matching on_..._result callback,
+// unless they return an error. A device that is asleep or gone may never
+// answer: the caller has to give up by itself. One interview and one bind can
+// be under way; a new one replaces it. Reports can be asked for the state of a
+// switch, temperature, occupancy and battery only.
 hal_zigbee_status_t hal_zigbee_request_interview(uint32_t correlation_id, uint16_t short_addr);
 hal_zigbee_status_t hal_zigbee_request_bind(
     uint32_t correlation_id,
@@ -130,6 +161,14 @@ hal_zigbee_status_t hal_zigbee_start_network_formation(void);
 hal_zigbee_status_t hal_zigbee_open_network(uint16_t duration_seconds);
 hal_zigbee_status_t hal_zigbee_close_network(void);
 hal_zigbee_status_t hal_zigbee_remove_device(uint16_t short_addr);
+// Asks a device that joined earlier whether it is still there. A device that
+// never left the network sends no join signal after the gateway restarts.
+// Only an answer is reported, through on_device_found. last_short_addr is used
+// when the stack does not remember the address of ieee_addr.
+hal_zigbee_status_t hal_zigbee_find_device(const uint8_t* ieee_addr, uint16_t last_short_addr);
+// Asks a device of the network whether it is there and whether it always
+// listens. Answered through on_device_checked, unless it returns an error.
+hal_zigbee_status_t hal_zigbee_check_device(uint16_t short_addr);
 hal_zigbee_status_t hal_zigbee_get_join_window_status(bool* open, uint16_t* seconds_left);
 bool hal_zigbee_is_network_formed(void);
 void hal_zigbee_poll(void);

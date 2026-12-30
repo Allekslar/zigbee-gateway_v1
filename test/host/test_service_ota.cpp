@@ -6,7 +6,9 @@
 
 #include "core_registry.hpp"
 #include "effect_executor.hpp"
+#include "hal_nvs.h"
 #include "hal_ota.h"
+#include "hal_wifi.h"
 #include "service_runtime.hpp"
 #include "version.hpp"
 
@@ -18,6 +20,12 @@ char g_last_expected_version[service::kOtaManifestVersionMaxLen]{};
 char g_last_expected_project[service::kOtaManifestProjectMaxLen]{};
 uint32_t g_last_timeout_ms = 0U;
 bool g_last_allow_plain_http = false;
+service::ServiceRuntime* g_tick_during_download = nullptr;
+
+extern "C" bool hal_ota_platform_verify_manifest_signature(
+    const char*, size_t, const char*, const char*, const char* signature_hex) {
+    return std::strcmp(signature_hex, "900d") == 0;
+}
 
 extern "C" int hal_ota_platform_perform_https_update(
     const hal_ota_https_request_t* request,
@@ -25,6 +33,7 @@ extern "C" int hal_ota_platform_perform_https_update(
     void* user_ctx,
     hal_ota_https_result_t* out_result) {
     assert(request != nullptr);
+    assert(std::strcmp(request->expected_sha256_hex, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == 0);
     assert(out_result != nullptr);
 
     std::memset(g_last_url, 0, sizeof(g_last_url));
@@ -58,6 +67,14 @@ extern "C" int hal_ota_platform_perform_https_update(
         progress_cb(1024U, 2048U, true, user_ctx);
     }
 
+    if (g_tick_during_download != nullptr) {
+        // The runtime task goes on while the update worker downloads.
+        for (uint32_t now_ms = 1000U; now_ms <= 40000U; now_ms += 1000U) {
+            (void)g_tick_during_download->tick(now_ms);
+        }
+        assert(!g_tick_during_download->zigbee_started());
+    }
+
     out_result->reboot_required = (g_next_status == HAL_OTA_HTTPS_STATUS_OK);
     return g_next_status == HAL_OTA_HTTPS_STATUS_OK ? 0 : -1;
 }
@@ -69,7 +86,78 @@ service::OtaStartRequest make_request(uint32_t request_id, const char* url, cons
     if (version != nullptr) {
         std::strncpy(request.manifest.version.data(), version, request.manifest.version.size() - 1U);
     }
+    std::strncpy(request.manifest.sha256.data(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", request.manifest.sha256.size() - 1U);
+    std::strncpy(request.manifest.signature_algo.data(), "ecdsa-p256-sha256", request.manifest.signature_algo.size() - 1U);
+    std::strncpy(request.manifest.signature_key_id.data(), "ota-release-v1", request.manifest.signature_key_id.size() - 1U);
+    std::strncpy(request.manifest.signature.data(), "900d", request.manifest.signature.size() - 1U);
     return request;
+}
+
+hal_wifi_mode_t wifi_mode() {
+    hal_wifi_mode_t mode = HAL_WIFI_MODE_NULL;
+    assert(hal_wifi_get_mode(&mode) == HAL_WIFI_STATUS_OK);
+    return mode;
+}
+
+// An update needs the memory of the provisioning AP, but must not cut off a
+// client or the only way into an offline gateway.
+void test_update_closes_unused_provisioning_ap() {
+    core::CoreRegistry registry;
+    service::EffectExecutor effect_executor;
+    service::ServiceRuntime runtime(registry, effect_executor);
+    assert(runtime.initialize_hal_adapter());
+    g_next_status = HAL_OTA_HTTPS_STATUS_DOWNLOAD_FAILED;
+    uint32_t request_id = 60U;
+    const auto update = [&] {
+        service::OtaResult result{};
+        ++request_id;
+        assert(runtime.post_ota_start(make_request(request_id, "https://updates.local/x.bin", "2.0.1")) ==
+               service::OtaSubmitStatus::kAccepted);
+        (void)runtime.process_pending();
+        assert(runtime.take_ota_result(request_id, &result));
+    };
+
+    assert(runtime.start_provisioning_ap("setup", "password"));
+    update();
+    assert(wifi_mode() == HAL_WIFI_MODE_AP);
+
+    hal_wifi_simulate_network_up();
+    (void)runtime.process_pending();
+    assert(runtime.state().network_connected);
+    hal_wifi_simulate_ap_client_count(1U);
+    update();
+    assert(wifi_mode() == HAL_WIFI_MODE_AP);
+
+    hal_wifi_simulate_ap_client_count(0U);
+    update();
+    assert(wifi_mode() == HAL_WIFI_MODE_STA);
+}
+
+// The memory of the closed AP is for the update, so Zigbee starts afterwards.
+void test_zigbee_waits_for_update() {
+    assert(hal_nvs_init() == HAL_NVS_STATUS_OK);
+    assert(hal_nvs_set_str("wifi_ssid", "Home_AP") == HAL_NVS_STATUS_OK);
+    core::CoreRegistry registry;
+    service::EffectExecutor effect_executor;
+    service::ServiceRuntime runtime(registry, effect_executor);
+    assert(runtime.initialize_hal_adapter());
+    assert(runtime.autoconnect_from_saved_credentials() ==
+           service::ServiceRuntime::BootAutoconnectResult::kConnectStarted);
+    (void)runtime.process_pending();
+    assert(runtime.state().network_connected);
+    assert(runtime.start_provisioning_ap("setup", "password"));
+    assert(!runtime.ensure_zigbee_started());
+
+    g_next_status = HAL_OTA_HTTPS_STATUS_DOWNLOAD_FAILED;
+    g_tick_during_download = &runtime;
+    assert(runtime.post_ota_start(make_request(70U, "https://updates.local/x.bin", "2.0.1")) ==
+           service::OtaSubmitStatus::kAccepted);
+    (void)runtime.process_pending();
+    g_tick_during_download = nullptr;
+    assert(wifi_mode() == HAL_WIFI_MODE_STA);
+
+    (void)runtime.tick(60000U);
+    assert(runtime.zigbee_started());
 }
 
 }  // namespace
@@ -134,5 +222,7 @@ int main() {
     assert(snapshot.transport_failure_stage == 3U);
     assert(std::strcmp(snapshot.target_version.data(), "2.0.1") == 0);
 
+    test_update_closes_unused_provisioning_ap();
+    test_zigbee_waits_for_update();
     return 0;
 }

@@ -21,6 +21,7 @@ static void* s_context = 0;
 #ifndef ESP_PLATFORM
 static hal_wifi_mode_t s_mock_mode = HAL_WIFI_MODE_NULL;
 static bool s_simulate_connect_failure = false;
+static size_t s_mock_ap_client_count = 0U;
 
 static void host_copy_cstr(char* dst, size_t dst_capacity, const char* src) {
     if (dst == NULL || src == NULL || dst_capacity == 0U) {
@@ -108,12 +109,14 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
     if (event_base == WIFI_EVENT) {
         switch (event_id) {
             case WIFI_EVENT_STA_DISCONNECTED: {
-                if (s_sta_event_group != NULL) {
+                const wifi_event_sta_disconnected_t* disconn = (const wifi_event_sta_disconnected_t*)event_data;
+                // Our own esp_wifi_disconnect() before each attempt reports this
+                // reason. It arrives late and is not the attempt's result.
+                const bool left_by_us = disconn != NULL && disconn->reason == WIFI_REASON_STA_LEAVING;
+                if (s_sta_event_group != NULL && !left_by_us) {
                     xEventGroupSetBits(s_sta_event_group, kStaDisconnectedBit);
                 }
-                if (event_data != NULL) {
-                    const wifi_event_sta_disconnected_t* disconn =
-                        (const wifi_event_sta_disconnected_t*)event_data;
+                if (disconn != NULL) {
                     ESP_LOGW(kTag, "STA disconnected, reason=%u", (unsigned)disconn->reason);
                 } else {
                     ESP_LOGW(kTag, "STA disconnected");
@@ -135,6 +138,13 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
             xEventGroupSetBits(s_sta_event_group, kStaGotIpBit);
         }
         s_sta_has_ip = true;
+        // Wi-Fi and Zigbee share one radio. Without modem sleep Wi-Fi leaves
+        // Zigbee little time to listen, and reports from devices get lost.
+        // hal_wifi_connect_sta_async() turns it off while connecting.
+        const esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        if (ps_err != ESP_OK) {
+            ESP_LOGW(kTag, "Modem sleep not enabled: %s", esp_err_to_name(ps_err));
+        }
         notify_network_up();
     }
 }
@@ -301,7 +311,11 @@ hal_wifi_status_t hal_wifi_set_mode(hal_wifi_mode_t mode) {
         return HAL_WIFI_STATUS_OK;
     }
 
-    (void)esp_wifi_stop();
+    // Adding the STA side to a running AP needs no stop, which would throw out
+    // everybody joined to the AP.
+    if (current_mode != WIFI_MODE_AP || target_mode != WIFI_MODE_APSTA) {
+        (void)esp_wifi_stop();
+    }
     if (esp_wifi_set_mode(target_mode) != ESP_OK) {
         wifi_ops_unlock();
         return HAL_WIFI_STATUS_ERR;
@@ -350,7 +364,14 @@ hal_wifi_status_t hal_wifi_start_ap(const char* ssid, const char* password) {
     if (password != 0 && password[0] != '\0') {
         const size_t pass_len = strnlen(password, sizeof(config.ap.password));
         memcpy(config.ap.password, password, pass_len);
-        config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+        /* Plan S6 "Provisioning and credentials" #4: "uses WPA2/WPA3
+         * settings supported by target." WIFI_AUTH_WPA2_WPA3_PSK is
+         * ESP-IDF's real mixed-mode auth setting (confirmed against
+         * esp_wifi_types_generic.h inside espressif/idf:release-v5.5) --
+         * accepts both WPA2-only and WPA3-capable clients, broader
+         * compatibility than WIFI_AUTH_WPA3_PSK alone for a provisioning
+         * network any admin device might join. */
+        config.ap.authmode = WIFI_AUTH_WPA2_WPA3_PSK;
     } else {
         config.ap.authmode = WIFI_AUTH_OPEN;
     }
@@ -380,8 +401,36 @@ hal_wifi_status_t hal_wifi_start_ap(const char* ssid, const char* password) {
     (void)ssid;
     (void)password;
     s_mock_mode = HAL_WIFI_MODE_AP;
-    if (s_callbacks.on_network_up != 0) {
-        s_callbacks.on_network_up(s_context);
+    return HAL_WIFI_STATUS_OK;
+#endif
+}
+
+hal_wifi_status_t hal_wifi_stop_ap(void) {
+#ifdef ESP_PLATFORM
+    const hal_wifi_status_t lock_status = wifi_ops_lock();
+    if (lock_status != HAL_WIFI_STATUS_OK) {
+        return lock_status;
+    }
+
+    // No esp_wifi_stop() here, unlike hal_wifi_set_mode(): it would drop the
+    // STA connection as well.
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_err_t err = esp_wifi_get_mode(&mode);
+    if (err == ESP_OK && (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA)) {
+        err = esp_wifi_set_mode(WIFI_MODE_STA);
+        if (err == ESP_OK) {
+            s_last_mode = WIFI_MODE_STA;
+            if (s_sta_has_ip) {
+                // Modem sleep works only without the AP, so ask for it again.
+                (void)esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+            }
+        }
+    }
+    wifi_ops_unlock();
+    return err == ESP_OK ? HAL_WIFI_STATUS_OK : HAL_WIFI_STATUS_ERR;
+#else
+    if (s_mock_mode == HAL_WIFI_MODE_AP || s_mock_mode == HAL_WIFI_MODE_APSTA) {
+        s_mock_mode = HAL_WIFI_MODE_STA;
     }
     return HAL_WIFI_STATUS_OK;
 #endif
@@ -418,6 +467,11 @@ hal_wifi_status_t hal_wifi_connect_sta_async(const char* ssid, const char* passw
         wifi_ops_unlock();
         return HAL_WIFI_STATUS_ERR;
     }
+    // Ensure reconnect attempts are deterministic: esp_wifi_connect() while an
+    // STA session is still active often returns "disconnect before connecting
+    // to new ap" and no new GOT_IP event is emitted. Before the new config,
+    // which the driver refuses while an earlier attempt is still running.
+    (void)esp_wifi_disconnect();
     if (esp_wifi_set_config(WIFI_IF_STA, &config) != ESP_OK) {
         wifi_ops_unlock();
         return HAL_WIFI_STATUS_ERR;
@@ -432,11 +486,6 @@ hal_wifi_status_t hal_wifi_connect_sta_async(const char* ssid, const char* passw
     if (s_sta_event_group != NULL) {
         (void)xEventGroupClearBits(s_sta_event_group, kStaGotIpBit | kStaDisconnectedBit);
     }
-
-    // Ensure reconnect attempts are deterministic: esp_wifi_connect() while an
-    // STA session is still active often returns "disconnect before connecting
-    // to new ap" and no new GOT_IP event is emitted.
-    (void)esp_wifi_disconnect();
 
     if (esp_wifi_connect() != ESP_OK) {
         wifi_ops_unlock();
@@ -537,7 +586,7 @@ hal_wifi_status_t hal_wifi_get_ap_client_count(size_t* count) {
     wifi_ops_unlock();
     return HAL_WIFI_STATUS_OK;
 #else
-    *count = 0U;
+    *count = s_mock_ap_client_count;
     return HAL_WIFI_STATUS_OK;
 #endif
 }
@@ -736,6 +785,14 @@ void hal_wifi_simulate_network_up(void) {
 void hal_wifi_simulate_connect_failure(bool enable) {
 #ifndef ESP_PLATFORM
     s_simulate_connect_failure = enable;
+#endif
+}
+
+void hal_wifi_simulate_ap_client_count(size_t count) {
+#ifndef ESP_PLATFORM
+    s_mock_ap_client_count = count;
+#else
+    (void)count;
 #endif
 }
 

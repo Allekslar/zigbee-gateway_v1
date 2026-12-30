@@ -27,6 +27,9 @@ target_include_directories(core_integration
 zg_apply_component_compile_policy(core_integration)
 
 set(SERVICE_SOURCES
+    ../../components/common/crc32c.cpp
+    ../../components/common/gateway_id.cpp
+    ../../components/common/utf8.cpp
     ../../components/service/application_command_mapper.cpp
     ../../components/service/bridge_snapshot_builder.cpp
     ../../components/service/command_manager.cpp
@@ -51,8 +54,12 @@ set(SERVICE_SOURCES
     ../../components/service/scan_manager.cpp
     ../../components/service/service_runtime.cpp
     ../../components/service/state_persistence_coordinator.cpp
+    ../../components/service/persisted_device_state.cpp
+    ../../components/service/persisted_state_store.cpp
     ../../components/service/device_descriptor_store.cpp
+    ../../components/service/device_name_store.cpp
     ../../components/service/device_locator_registry.cpp
+    ../../components/service/matter_endpoint_registry.cpp
     ../../components/service/tuya_fingerprint.cpp
     ../../components/service/tuya_dp_parser.cpp
     ../../components/service/tuya_contact_sensor_plugin.cpp
@@ -65,7 +72,9 @@ set(SERVICE_SOURCES
 )
 
 set(APP_HAL_SERVICE_SOURCES
+    ../../components/app_hal/hal_identity.c
     ../../components/app_hal/hal_led.c
+    ../../components/app_hal/hal_matter.c
     ../../components/app_hal/hal_nvs.c
     ../../components/app_hal/hal_ota.c
     ../../components/app_hal/hal_rcp.c
@@ -87,6 +96,7 @@ zg_apply_component_compile_policy(service_integration)
 
 add_library(web_ui_integration STATIC
     ../../components/web_ui/web_handler_common.cpp
+    ../../components/web_ui/web_v1_common.cpp
 )
 target_include_directories(web_ui_integration
     PUBLIC
@@ -144,6 +154,20 @@ target_include_directories(test_integration_web_handlers_device
 target_link_libraries(test_integration_web_handlers_device PRIVATE service_integration web_ui_integration)
 zg_apply_component_compile_policy(test_integration_web_handlers_device)
 add_test(NAME test_integration_web_handlers_device COMMAND test_integration_web_handlers_device)
+
+add_executable(test_integration_web_handlers_v1 test_integration_web_handlers_v1.cpp)
+target_include_directories(test_integration_web_handlers_v1
+    PRIVATE
+        ../../components/web_ui/include
+        ../../components/web_ui
+        ../../components/service/include
+        ../../components/app_hal/include
+        ../../components/common/include
+        ../../components/core/include
+)
+target_link_libraries(test_integration_web_handlers_v1 PRIVATE service_integration web_ui_integration)
+zg_apply_component_compile_policy(test_integration_web_handlers_v1)
+add_test(NAME test_integration_web_handlers_v1 COMMAND test_integration_web_handlers_v1)
 
 add_executable(test_integration_web_handlers_static test_integration_web_handlers_static.cpp)
 target_include_directories(test_integration_web_handlers_static

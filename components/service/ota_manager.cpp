@@ -455,34 +455,25 @@ bool OtaManager::process_request(ServiceRuntime& runtime, const OtaStartRequest&
         return false;
     }
 
+    // The download needs the memory. While offline the AP is the only way in,
+    // and the update could not start anyway.
+    ServiceRuntime::CoreReadModel core_snapshot{};
+    if (runtime.capture_core_read_model(&core_snapshot) && core_snapshot.network_connected) {
+        runtime.connectivity_manager_.close_unused_provisioning_ap();
+    }
+
     hal_ota_https_result_t hal_result{};
     ProgressContext progress_context{};
     progress_context.manager = this;
     progress_context.request_id = request.request_id;
 
 #ifdef ESP_PLATFORM
-    bool mqtt_paused_for_ota = false;
-    bool mqtt_resources_released = false;
-    if (hal_mqtt_is_enabled()) {
-        const hal_mqtt_status_t mqtt_stop_status = hal_mqtt_stop();
-        OTA_LOGI(
-            "OTA worker mqtt stop request_id=%" PRIu32 " status=%d",
-            request.request_id,
-            static_cast<int>(mqtt_stop_status));
-        if (mqtt_stop_status == HAL_MQTT_STATUS_OK) {
-            mqtt_paused_for_ota = true;
-            persist_ota_debug_breadcrumb(request.request_id, "mqtt_paused");
-            const hal_mqtt_status_t mqtt_release_status = hal_mqtt_release_resources();
-            OTA_LOGI(
-                "OTA worker mqtt release request_id=%" PRIu32 " status=%d",
-                request.request_id,
-                static_cast<int>(mqtt_release_status));
-            if (mqtt_release_status == HAL_MQTT_STATUS_OK) {
-                mqtt_resources_released = true;
-                persist_ota_debug_breadcrumb(request.request_id, "mqtt_released");
-            }
-            vTaskDelay(kOtaWorkerPreflightDelayTicks);
-        }
+    const bool mqtt_paused_for_ota = hal_mqtt_is_enabled();
+    if (mqtt_paused_for_ota) {
+        hal_mqtt_pause();
+        OTA_LOGI("OTA worker mqtt paused request_id=%" PRIu32, request.request_id);
+        persist_ota_debug_breadcrumb(request.request_id, "mqtt_paused");
+        vTaskDelay(kOtaWorkerPreflightDelayTicks);
     }
 #endif
 
@@ -535,18 +526,9 @@ bool OtaManager::process_request(ServiceRuntime& runtime, const OtaStartRequest&
                 static_cast<unsigned>(CONFIG_ZGW_MQTT_RESUME_AFTER_OTA_DELAY_MS));
             vTaskDelay(kOtaWorkerMqttResumeDelayTicks);
         }
-        if (mqtt_resources_released) {
-            const hal_mqtt_status_t mqtt_restore_status = hal_mqtt_restore_resources();
-            OTA_LOGI(
-                "OTA worker mqtt restore request_id=%" PRIu32 " status=%d",
-                request.request_id,
-                static_cast<int>(mqtt_restore_status));
-        }
-        const hal_mqtt_status_t mqtt_start_status = hal_mqtt_start();
-        OTA_LOGI(
-            "OTA worker mqtt resume request_id=%" PRIu32 " status=%d",
-            request.request_id,
-            static_cast<int>(mqtt_start_status));
+        // The MQTT bridge owns the client and re-creates it from here.
+        hal_mqtt_resume();
+        OTA_LOGI("OTA worker mqtt resumed request_id=%" PRIu32, request.request_id);
     }
 #endif
 

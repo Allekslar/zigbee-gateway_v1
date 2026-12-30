@@ -42,6 +42,8 @@ hal_wifi_status_t hal_wifi_register_callbacks(const hal_wifi_callbacks_t* callba
 hal_wifi_status_t hal_wifi_get_mode(hal_wifi_mode_t* mode);
 hal_wifi_status_t hal_wifi_set_mode(hal_wifi_mode_t mode);
 hal_wifi_status_t hal_wifi_start_ap(const char* ssid, const char* password);
+// Closes the access point without interrupting an established STA connection.
+hal_wifi_status_t hal_wifi_stop_ap(void);
 hal_wifi_status_t hal_wifi_connect_sta_async(const char* ssid, const char* password);
 hal_wifi_status_t hal_wifi_connect_sta(const char* ssid, const char* password);
 hal_wifi_status_t hal_wifi_get_ap_client_count(size_t* count);
@@ -51,6 +53,7 @@ hal_wifi_status_t hal_wifi_refresh(void);
 void hal_wifi_simulate_network_up(void);
 void hal_wifi_simulate_network_down(void);
 void hal_wifi_simulate_connect_failure(bool enable);
+void hal_wifi_simulate_ap_client_count(size_t count);
 
 #ifdef __cplusplus
 }

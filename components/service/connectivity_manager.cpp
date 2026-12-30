@@ -29,7 +29,19 @@ constexpr const char* kTag = LOG_TAG_SERVICE_RUNTIME;
 
 constexpr uint32_t kServiceZigbeePrimaryChannelMask = (1UL << 13);
 constexpr uint8_t kServiceZigbeeMaxChildren = 16U;
-constexpr uint8_t kAutoconnectRetryLimit = 5U;
+// Retries never stop: the router may come back hours after the gateway did.
+constexpr uint32_t kAutoconnectDelayMaxMs = 60000U;
+// Tries at boot before the provisioning AP opens: the first one often misses a
+// weak or busy router, and the AP would then open for nothing.
+constexpr int kBootConnectAttempts = 3;
+// While the provisioning AP is open, every attempt takes the radio off its
+// channel for seconds, so a phone cannot join then. Leave long quiet periods.
+constexpr uint32_t kProvisioningApRetryDelayMs = 120000U;
+constexpr uint32_t kZigbeeStartRetryDelayMs = 10000U;
+// Once connected, a phone gets this long to rejoin the AP (it moves to the
+// router's channel) and to show the result.
+constexpr uint32_t kProvisioningApIdleCloseMs = 60000U;
+constexpr uint32_t kProvisioningApCheckIntervalMs = 5000U;
 
 bool is_deadline_reached(uint32_t now_ms, uint32_t deadline_ms) noexcept {
     return static_cast<int32_t>(now_ms - deadline_ms) >= 0;
@@ -80,26 +92,60 @@ bool ConnectivityManager::start_provisioning_ap(const char* ssid, const char* pa
     if (ssid == nullptr || password == nullptr || ssid[0] == '\0') {
         return false;
     }
-    return hal_wifi_start_ap(ssid, password) == HAL_WIFI_STATUS_OK;
+    // Set first: a retry on the runtime task must not close the AP just opened.
+    provisioning_ap_open_.store(true, std::memory_order_release);
+    if (hal_wifi_start_ap(ssid, password) != HAL_WIFI_STATUS_OK) {
+        provisioning_ap_open_.store(false, std::memory_order_release);
+        return false;
+    }
+    return true;
 }
 
-ConnectivityAutoconnectResult ConnectivityManager::autoconnect_from_saved_credentials(ServiceRuntime& runtime) noexcept {
-    const uint32_t now = runtime.monotonic_now_ms();
-    if (next_autoconnect_attempt_ms_ != 0 && !is_deadline_reached(now, next_autoconnect_attempt_ms_)) {
-        return ConnectivityAutoconnectResult::kConnectFailed;
+void ConnectivityManager::close_unused_provisioning_ap() noexcept {
+    if (!provisioning_ap_open_.load(std::memory_order_acquire)) {
+        return;
     }
+    size_t client_count = 0U;
+    if (hal_wifi_get_ap_client_count(&client_count) != HAL_WIFI_STATUS_OK || client_count > 0U) {
+        CM_LOGW("Provisioning AP kept open: in use");
+        return;
+    }
+    // Cleared first: a retry on the runtime task must not reopen the AP while
+    // the flag says it is closed.
+    provisioning_ap_open_.store(false, std::memory_order_release);
+    if (hal_wifi_stop_ap() != HAL_WIFI_STATUS_OK) {
+        provisioning_ap_open_.store(true, std::memory_order_release);
+        return;
+    }
+    CM_LOGI("Provisioning AP closed: memory needed");
+}
 
-    if (autoconnect_retry_count_ >= kAutoconnectRetryLimit) {
-        CM_LOGW("Auto-connect suppressed: reached max retries (%u)", kAutoconnectRetryLimit);
-        runtime.stats_.current_backoff_ms.store(0U, std::memory_order_relaxed);
-        return ConnectivityAutoconnectResult::kConnectFailed;
+ConnectivityAutoconnectResult ConnectivityManager::autoconnect_at_boot(ServiceRuntime& runtime) noexcept {
+    // Waits for the result: app_main needs it to decide about the provisioning
+    // AP. The runtime task already runs and stays out until this has finished.
+    const ConnectivityAutoconnectResult result = autoconnect(runtime, true);
+    boot_autoconnect_finished_.store(true, std::memory_order_release);
+    return result;
+}
+
+void ConnectivityManager::on_network_down(ServiceRuntime& runtime) noexcept {
+    if (boot_autoconnect_finished_.load(std::memory_order_acquire)) {
+        (void)autoconnect(runtime, false);
+    }
+}
+
+ConnectivityAutoconnectResult ConnectivityManager::autoconnect(
+    ServiceRuntime& runtime, const bool wait_for_result) noexcept {
+    if (autoconnect_attempt_pending_) {
+        // The previous attempt was started but never reached an address.
+        autoconnect_attempt_pending_ = false;
+        (void)runtime.stats_.autoconnect_failures.fetch_add(1, std::memory_order_relaxed);
     }
 
     char ssid[33]{};
     if (hal_nvs_get_str("wifi_ssid", ssid, sizeof(ssid)) != HAL_NVS_STATUS_OK || ssid[0] == '\0') {
-        CM_LOGI("Auto-connect skipped: saved Wi-Fi credentials not found");
-        autoconnect_retry_count_ = kAutoconnectRetryLimit;
-        runtime.stats_.current_backoff_ms.store(0U, std::memory_order_relaxed);
+        // They may be saved later, so keep looking.
+        schedule_autoconnect(runtime);
         return ConnectivityAutoconnectResult::kCredentialsMissing;
     }
 
@@ -108,59 +154,74 @@ ConnectivityAutoconnectResult ConnectivityManager::autoconnect_from_saved_creden
         password[0] = '\0';
     }
 
-    // For the boot-time autoconnect experiment we must explicitly normalize the
-    // driver back to STA-only. Otherwise persisted Wi-Fi driver state can keep
-    // the device in APSTA even when app_main skips provisioning AP startup.
-    if (hal_wifi_set_mode(HAL_WIFI_MODE_STA) != HAL_WIFI_STATUS_OK) {
-        CM_LOGI("Auto-connect failed: unable to force Wi-Fi mode to STA before connect");
-        return ConnectivityAutoconnectResult::kConnectFailed;
+    bool started = start_connect(ssid, password, wait_for_result);
+    for (int attempt = 1; !started && wait_for_result && attempt < kBootConnectAttempts; ++attempt) {
+        CM_LOGI("Auto-connect: trying again before opening the provisioning AP");
+        started = start_connect(ssid, password, wait_for_result);
     }
-
-    // Keep provisioning UI stable on softAP. Background autoconnect attempts in
-    // AP/APSTA can disrupt active HTTP sessions due to channel/mode transitions.
-    hal_wifi_mode_t mode = HAL_WIFI_MODE_NULL;
-    if (hal_wifi_get_mode(&mode) != HAL_WIFI_STATUS_OK) {
-        CM_LOGW("Auto-connect skipped: unable to read Wi-Fi mode");
-        return ConnectivityAutoconnectResult::kConnectFailed;
-    }
-    if (mode == HAL_WIFI_MODE_AP || mode == HAL_WIFI_MODE_APSTA) {
-        size_t ap_client_count = 0U;
-        const hal_wifi_status_t ap_client_status = hal_wifi_get_ap_client_count(&ap_client_count);
-        if (ap_client_status != HAL_WIFI_STATUS_OK) {
-            CM_LOGW("Auto-connect deferred in AP/APSTA: unable to read softAP station count");
-            return ConnectivityAutoconnectResult::kConnectFailed;
-        }
-        if (ap_client_count > 0U) {
-            CM_LOGI(
-                "Auto-connect deferred in AP/APSTA while %u softAP client(s) are connected",
-                static_cast<unsigned>(ap_client_count));
-            return ConnectivityAutoconnectResult::kConnectFailed;
-        }
-    }
-
-    if (hal_wifi_connect_sta(ssid, password) != HAL_WIFI_STATUS_OK) {
-        const uint32_t delay_ms = (1UL << autoconnect_retry_count_) * 1000U;
-        next_autoconnect_attempt_ms_ = now + delay_ms;
-        runtime.stats_.current_backoff_ms.store(delay_ms, std::memory_order_relaxed);
-
-        ++autoconnect_retry_count_;
+    if (!started) {
         (void)runtime.stats_.autoconnect_failures.fetch_add(1, std::memory_order_relaxed);
-        CM_LOGW(
-            "Auto-connect failed (attempt %u), next retry in %lu ms",
-            autoconnect_retry_count_,
-            static_cast<unsigned long>(delay_ms));
+        schedule_autoconnect(runtime);
+        CM_LOGW("Auto-connect failed, will retry in %lu ms",
+                static_cast<unsigned long>(runtime.stats_.current_backoff_ms.load(std::memory_order_relaxed)));
         return ConnectivityAutoconnectResult::kConnectFailed;
     }
 
-    autoconnect_retry_count_ = 0;
-    next_autoconnect_attempt_ms_ = 0;
-    runtime.stats_.current_backoff_ms.store(0U, std::memory_order_relaxed);
     mark_wifi_credentials_available();
-#ifdef ESP_PLATFORM
-    CM_LOGI("Auto-connect: Wi-Fi connect requested, Zigbee start deferred until network up");
-#endif
-
+    if (wait_for_result) {
+        clear_autoconnect_backoff(runtime);
+        CM_LOGI("Auto-connect: connected");
+    } else {
+        autoconnect_attempt_pending_ = true;
+        schedule_autoconnect(runtime);
+        CM_LOGI("Auto-connect: Wi-Fi connect requested");
+    }
     return ConnectivityAutoconnectResult::kConnectStarted;
+}
+
+bool ConnectivityManager::start_connect(
+    const char* ssid, const char* password, const bool wait_for_result) noexcept {
+    // The provisioning AP stays open between attempts: it is the only way in
+    // when the saved network no longer exists.
+    const bool keep_ap = provisioning_ap_open_.load(std::memory_order_acquire);
+    if (keep_ap) {
+        // Do not cut off somebody who is using it: an attempt changes channels.
+        size_t ap_client_count = 0U;
+        if (hal_wifi_get_ap_client_count(&ap_client_count) != HAL_WIFI_STATUS_OK || ap_client_count > 0U) {
+            CM_LOGI("Auto-connect deferred: provisioning AP in use");
+            return false;
+        }
+    }
+
+    // Set explicitly: the driver persists its mode, so after a reboot it can
+    // still be in APSTA.
+    if (hal_wifi_set_mode(keep_ap ? HAL_WIFI_MODE_APSTA : HAL_WIFI_MODE_STA) != HAL_WIFI_STATUS_OK) {
+        return false;
+    }
+
+    if (keep_ap) {
+        // Another task may have closed it meanwhile; it is open again now.
+        provisioning_ap_open_.store(true, std::memory_order_release);
+    }
+
+    // Later attempts must not block the runtime task for seconds each time;
+    // their success arrives as a network-up event.
+    const hal_wifi_status_t status =
+        wait_for_result ? hal_wifi_connect_sta(ssid, password) : hal_wifi_connect_sta_async(ssid, password);
+    return status == HAL_WIFI_STATUS_OK;
+}
+
+void ConnectivityManager::schedule_autoconnect(ServiceRuntime& runtime) noexcept {
+    uint32_t delay_ms = autoconnect_delay_ms_;
+    if (provisioning_ap_open_.load(std::memory_order_acquire)) {
+        delay_ms = kProvisioningApRetryDelayMs;
+    } else {
+        autoconnect_delay_ms_ = delay_ms >= kAutoconnectDelayMaxMs / 2U ? kAutoconnectDelayMaxMs : delay_ms * 2U;
+    }
+    // Counted from now, not from the start of an attempt that took seconds.
+    const uint32_t at_ms = runtime.monotonic_now_ms() + delay_ms;
+    next_autoconnect_attempt_ms_ = at_ms == 0U ? 1U : at_ms;  // 0 means "not scheduled"
+    runtime.stats_.current_backoff_ms.store(delay_ms, std::memory_order_relaxed);
 }
 
 bool ConnectivityManager::has_saved_wifi_credentials() noexcept {
@@ -173,11 +234,39 @@ void ConnectivityManager::mark_wifi_credentials_available() noexcept {
 }
 
 bool ConnectivityManager::ensure_zigbee_started(ServiceRuntime& runtime) noexcept {
+    const bool started = start_zigbee(runtime);
+    // Set only after the attempt: service_autoconnect() must not start a second one meanwhile.
+    zigbee_start_wanted_.store(!started, std::memory_order_release);
+    return started;
+}
+
+void ConnectivityManager::retry_zigbee_start(ServiceRuntime& runtime, const uint32_t now_ms) noexcept {
+    // An update closes the AP to get its memory: do not take it for Zigbee.
+    if (!zigbee_start_wanted_.load(std::memory_order_acquire) ||
+        provisioning_ap_open_.load(std::memory_order_acquire) || runtime.ota_manager_.has_pending_or_busy()) {
+        return;
+    }
+    if (zigbee_retry_scheduled_ && !is_deadline_reached(now_ms, next_zigbee_retry_ms_)) {
+        return;
+    }
+    zigbee_retry_scheduled_ = true;
+    next_zigbee_retry_ms_ = now_ms + kZigbeeStartRetryDelayMs;
+    (void)ensure_zigbee_started(runtime);
+}
+
+bool ConnectivityManager::start_zigbee(ServiceRuntime& runtime) noexcept {
     if (zigbee_started_) {
         return true;
     }
 
     if (!zigbee_start_allowed_) {
+        return false;
+    }
+
+    if (provisioning_ap_open_.load(std::memory_order_acquire)) {
+        // One radio: with Zigbee running next to the AP, no phone can join it.
+        // service_autoconnect() starts Zigbee once the AP is closed.
+        CM_LOGI("Zigbee start postponed: provisioning AP is open");
         return false;
     }
 
@@ -212,20 +301,63 @@ bool ConnectivityManager::zigbee_started() const noexcept {
     return zigbee_started_;
 }
 
-bool ConnectivityManager::can_attempt_autoconnect(uint32_t now_ms, uint8_t max_retries) const noexcept {
-    if (autoconnect_retry_count_ >= max_retries) {
-        return false;
+void ConnectivityManager::service_autoconnect(
+    ServiceRuntime& runtime, const uint32_t now_ms, const bool network_connected) noexcept {
+    if (!boot_autoconnect_finished_.load(std::memory_order_acquire)) {
+        return;
     }
-
+    if (network_connected) {
+        if (next_autoconnect_attempt_ms_ != 0U || autoconnect_attempt_pending_) {
+            clear_autoconnect_backoff(runtime);
+        }
+        service_provisioning_ap(now_ms);
+        retry_zigbee_start(runtime, now_ms);
+        return;
+    }
+    ap_close_scheduled_ = false;
+    const bool ap_open = provisioning_ap_open_.load(std::memory_order_acquire);
+    if (ap_open && !ap_was_open_) {
+        // The attempt scheduled before the AP opened would come too soon.
+        schedule_autoconnect(runtime);
+    }
+    ap_was_open_ = ap_open;
     if (next_autoconnect_attempt_ms_ == 0U) {
-        return false;
+        // E.g. a connection requested by the user has failed: return to the
+        // saved network.
+        schedule_autoconnect(runtime);
+        return;
     }
+    if (is_deadline_reached(now_ms, next_autoconnect_attempt_ms_)) {
+        (void)autoconnect(runtime, false);
+    }
+}
 
-    return is_deadline_reached(now_ms, next_autoconnect_attempt_ms_);
+void ConnectivityManager::service_provisioning_ap(const uint32_t now_ms) noexcept {
+    if (!provisioning_ap_open_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (ap_close_scheduled_ && !is_deadline_reached(now_ms, next_ap_check_ms_)) {
+        return;
+    }
+    next_ap_check_ms_ = now_ms + kProvisioningApCheckIntervalMs;
+
+    size_t client_count = 0U;
+    const bool in_use = hal_wifi_get_ap_client_count(&client_count) != HAL_WIFI_STATUS_OK || client_count > 0U;
+    if (!ap_close_scheduled_ || in_use) {
+        ap_close_scheduled_ = true;
+        ap_close_at_ms_ = now_ms + kProvisioningApIdleCloseMs;
+        return;
+    }
+    if (is_deadline_reached(now_ms, ap_close_at_ms_) && hal_wifi_stop_ap() == HAL_WIFI_STATUS_OK) {
+        provisioning_ap_open_.store(false, std::memory_order_release);
+        ap_close_scheduled_ = false;
+        CM_LOGI("Provisioning AP closed: connected and no longer in use");
+    }
 }
 
 void ConnectivityManager::clear_autoconnect_backoff(ServiceRuntime& runtime) noexcept {
-    autoconnect_retry_count_ = 0;
+    autoconnect_delay_ms_ = kAutoconnectDelayMinMs;
+    autoconnect_attempt_pending_ = false;
     next_autoconnect_attempt_ms_ = 0U;
     runtime.stats_.current_backoff_ms.store(0U, std::memory_order_relaxed);
 }

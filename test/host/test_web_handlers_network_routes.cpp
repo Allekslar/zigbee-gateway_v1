@@ -47,6 +47,10 @@ extern "C" esp_err_t httpd_register_uri_handler(httpd_handle_t handle, const htt
     return ESP_OK;
 }
 
+extern "C" esp_err_t httpd_resp_set_hdr(httpd_req_t*, const char*, const char*) {
+    return ESP_OK;
+}
+
 extern "C" esp_err_t httpd_resp_set_status(httpd_req_t* req, const char* status) {
     (void)req;
     g_last_status = status == nullptr ? "" : status;

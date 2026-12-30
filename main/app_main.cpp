@@ -5,23 +5,25 @@
 #include <inttypes.h>
 #include "effect_executor.hpp"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "gateway_id.hpp"
 #include "hal_matter.h"
 #include "hal_mdns.h"
 #include "log_tags.h"
 #include "matter_bridge.hpp"
 #include "mqtt_bridge.hpp"
 #include "ota_bootstrap.hpp"
+#include "provisioning_secrets.hpp"
 #include "sdkconfig.h"
+#include "security_bounds.hpp"
 #include "service_runtime.hpp"
 #include "web_server.hpp"
 
 namespace {
 
 constexpr const char* kTag = LOG_TAG_APP_MAIN;
-constexpr const char* kGatewayHostName = "zigbee-gateway";
-constexpr const char* kProvisioningApPassword = "12345678";
 constexpr TickType_t kDeferredZigbeeStartDelayTicks = pdMS_TO_TICKS(15000);
 constexpr const char* kDeferredZigbeeTaskName = "zigbee_start";
 constexpr uint32_t kDeferredZigbeeTaskStackSize = 4096U;
@@ -50,6 +52,13 @@ void deferred_zigbee_start_task(void* arg) {
 }  // namespace
 
 extern "C" void app_main(void) {
+    // A reset over USB (flashing, opening the serial port) does not reset the
+    // radio. If Zigbee was running, Wi-Fi then receives nothing until a real
+    // restart. A software restart resets the radio too.
+    if (esp_reset_reason() == ESP_RST_USB) {
+        esp_restart();
+    }
+
     // Capabilities are computed once from Kconfig/HAL truth sources and handed
     // to the service-owned RuntimeCapabilities projection before anything else
     // starts. Adapters/UI must consult g_runtime.capabilities() rather than
@@ -77,45 +86,23 @@ extern "C" void app_main(void) {
         }
     }
 
-    const service::ServiceRuntime::BootAutoconnectResult autoconnect_result =
-        g_runtime.autoconnect_from_saved_credentials();
-
-    const bool should_start_provisioning_ap =
-        autoconnect_result == service::ServiceRuntime::BootAutoconnectResult::kCredentialsMissing ||
-        autoconnect_result == service::ServiceRuntime::BootAutoconnectResult::kConnectFailed;
-    if (should_start_provisioning_ap) {
-        if (!g_runtime.start_provisioning_ap(kGatewayHostName, kProvisioningApPassword)) {
-            ESP_LOGE(kTag, "Wi-Fi AP start failed");
-            while (true) {
-                vTaskDelay(pdMS_TO_TICKS(1000));
-            }
-        }
-        ESP_LOGI(kTag, "Wi-Fi AP started (SSID/host=%s)", kGatewayHostName);
-    } else {
-        ESP_LOGI(kTag, "Wi-Fi AP skipped: saved credentials available and autoconnect started");
-    }
-
-    if (hal_mdns_start(kGatewayHostName) != 0) {
-        ESP_LOGE(kTag, "mDNS start failed for host '%s'", kGatewayHostName);
-        while (true) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
-    }
-    ESP_LOGI(kTag, "mDNS started: http://%s.local", kGatewayHostName);
-
-    switch (autoconnect_result) {
-        case service::ServiceRuntime::BootAutoconnectResult::kCredentialsMissing:
-            ESP_LOGI(kTag, "Saved Wi-Fi credentials not found, AP-only mode");
-            break;
-        case service::ServiceRuntime::BootAutoconnectResult::kConnectStarted:
-            ESP_LOGI(kTag, "Auto-connect started from saved credentials");
-            break;
-        case service::ServiceRuntime::BootAutoconnectResult::kConnectFailed:
-        default:
-            ESP_LOGW(kTag, "Auto-connect failed from saved credentials");
-            break;
-    }
-
+    // Plan-independent, real-hardware-found ordering fix: g_runtime.
+    // start() (creates the runtime/scan-worker/RCP-worker tasks) has no
+    // real dependency on Wi-Fi connectivity -- config_manager_.load()
+    // already ran in ServiceRuntime's own constructor, well before
+    // app_main() starts. Deliberately called HERE, before Wi-Fi
+    // autoconnect/AP start below, rather than after (its own original
+    // position): a real "Stack protection fault" was found on real
+    // ESP32-C6 hardware where this call's own task-stack allocation
+    // (hal_alloc_internal_sram(), MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT|
+    // MALLOC_CAP_DMA) failed -- confirmed via real heap diagnostics that
+    // a successful Wi-Fi STATION connection (this project's very first
+    // one ever exercised on real hardware, requested via a real user
+    // Wi-Fi network) consumes roughly 75KB of internal SRAM (station
+    // buffers, DHCP/ARP, lwIP) by this point in boot, leaving only ~2KB
+    // DMA-capable free where 9216 bytes are needed. Calling this before
+    // Wi-Fi starts lets these tasks claim their stacks while internal
+    // SRAM is still almost entirely free (~77KB observed).
     if (!g_runtime.start()) {
         const service::ConfigManager::LoadReport& config_report = g_runtime.config_load_report();
         ESP_LOGE(
@@ -145,6 +132,102 @@ extern "C" void app_main(void) {
             "Config schema repair could not be persisted (from_schema=%" PRIu32 " to_schema=%" PRIu32 ")",
             config_report.from_schema_version,
             config_report.to_schema_version);
+    }
+
+    const service::ServiceRuntime::BootAutoconnectResult autoconnect_result =
+        g_runtime.autoconnect_from_saved_credentials();
+
+    const bool should_start_provisioning_ap =
+        autoconnect_result == service::ServiceRuntime::BootAutoconnectResult::kCredentialsMissing ||
+        autoconnect_result == service::ServiceRuntime::BootAutoconnectResult::kConnectFailed;
+    if (should_start_provisioning_ap) {
+        // Plan S6 "Provisioning and credentials" #1 + #4: no shared/default
+        // secret. Production derives the passphrase from the per-device
+        // manufacturing secret, so it matches the printed device label
+        // (scripts/make_device_label.py) and is never logged. Development has
+        // no such secret: it draws a new passphrase and prints it.
+        char provisioning_ssid[32]{};
+        char provisioning_passphrase[service::SecurityBounds::kProvisioningPassphraseBase32Chars + 1U]{};
+        if (!service::build_provisioning_ap_ssid(
+                g_runtime.gateway_id(), service::kGatewayHostNamePrefix, provisioning_ssid,
+                sizeof(provisioning_ssid))) {
+            ESP_LOGE(kTag, "Provisioning AP SSID generation failed");
+            while (true) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            }
+        }
+#if defined(CONFIG_ZGW_PRODUCTION_PROFILE) && CONFIG_ZGW_PRODUCTION_PROFILE
+        service::ProvisioningSecret device_secret{};
+        const bool passphrase_ready =
+            service::provisioning_secret_provider_get(&device_secret) ==
+                service::ProvisioningSecretStatus::kAvailable &&
+            service::derive_provisioning_passphrase(
+                device_secret, provisioning_passphrase, sizeof(provisioning_passphrase));
+#else
+        const bool passphrase_ready =
+            service::generate_provisioning_passphrase(provisioning_passphrase, sizeof(provisioning_passphrase));
+#endif
+        if (!passphrase_ready) {
+            // Never open the access point without a passphrase. The rest of the
+            // gateway keeps starting, so a saved network can still be retried.
+            ESP_LOGE(kTag, "Wi-Fi AP not started: no passphrase (device secret missing or unreadable)");
+        } else if (!g_runtime.start_provisioning_ap(provisioning_ssid, provisioning_passphrase)) {
+            ESP_LOGE(kTag, "Wi-Fi AP start failed");
+            while (true) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            }
+        } else {
+#if defined(CONFIG_ZGW_PRODUCTION_PROFILE) && CONFIG_ZGW_PRODUCTION_PROFILE
+            ESP_LOGI(kTag, "Wi-Fi AP started (SSID=%s), passphrase is on the device label", provisioning_ssid);
+#else
+            ESP_LOGI(kTag, "Wi-Fi AP started (SSID=%s, passphrase=%s) -- development build only",
+                     provisioning_ssid, provisioning_passphrase);
+#endif
+        }
+    } else {
+        ESP_LOGI(kTag, "Wi-Fi AP skipped: saved credentials available and autoconnect started");
+    }
+
+    // Plan S6 "HTTPS and sessions" #9: "Derive production mDNS host
+    // exactly as zigbee-gateway-<last6>.local and advertise only
+    // https://." build_gateway_mdns_host() itself picks the
+    // production-suffixed vs. plain-development hostname
+    // (CONFIG_ZGW_PRODUCTION_PROFILE); the advertised URL scheme below
+    // mirrors web_server.cpp's own plan #7 choice of listener for this
+    // exact build (production speaks HTTPS only, development speaks
+    // plain HTTP) -- never claims https:// for a listener that is
+    // actually serving plain HTTP, which would actively mislead an
+    // installer into a URL that cannot work.
+    char mdns_host[32]{};
+    if (!service::build_gateway_mdns_host(g_runtime.gateway_id(), mdns_host, sizeof(mdns_host))) {
+        ESP_LOGE(kTag, "mDNS host name generation failed");
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+    if (hal_mdns_start(mdns_host) != 0) {
+        ESP_LOGE(kTag, "mDNS start failed for host '%s'", mdns_host);
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+#if defined(CONFIG_ZGW_PRODUCTION_PROFILE) && CONFIG_ZGW_PRODUCTION_PROFILE
+    ESP_LOGI(kTag, "mDNS started: https://%s.local", mdns_host);
+#else
+    ESP_LOGI(kTag, "mDNS started: http://%s.local", mdns_host);
+#endif
+
+    switch (autoconnect_result) {
+        case service::ServiceRuntime::BootAutoconnectResult::kCredentialsMissing:
+            ESP_LOGI(kTag, "Saved Wi-Fi credentials not found, AP-only mode");
+            break;
+        case service::ServiceRuntime::BootAutoconnectResult::kConnectStarted:
+            ESP_LOGI(kTag, "Auto-connect started from saved credentials");
+            break;
+        case service::ServiceRuntime::BootAutoconnectResult::kConnectFailed:
+        default:
+            ESP_LOGW(kTag, "Auto-connect failed from saved credentials");
+            break;
     }
 
     if (!g_web_server.start()) {

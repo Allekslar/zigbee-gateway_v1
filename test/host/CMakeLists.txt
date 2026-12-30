@@ -27,6 +27,10 @@ target_include_directories(core_host
 zg_apply_component_compile_policy(core_host)
 
 set(SERVICE_SOURCES
+    ../../components/common/crc32c.cpp
+    ../../components/common/gateway_id.cpp
+    ../../components/common/utf8.cpp
+    ../../components/common/base32.cpp
     ../../components/service/application_command_mapper.cpp
     ../../components/service/bridge_snapshot_builder.cpp
     ../../components/service/command_manager.cpp
@@ -34,6 +38,8 @@ set(SERVICE_SOURCES
     ../../components/service/config_manager.cpp
     ../../components/service/devices_api_snapshot_builder.cpp
     ../../components/service/device_manager.cpp
+    ../../components/service/device_presence_monitor.cpp
+    ../../components/service/device_setup_coordinator.cpp
     ../../components/service/effect_executor.cpp
     ../../components/service/read_model_coordinator.cpp
     ../../components/service/network_manager.cpp
@@ -51,9 +57,33 @@ set(SERVICE_SOURCES
     ../../components/service/scan_manager.cpp
     ../../components/service/service_runtime.cpp
     ../../components/service/state_persistence_coordinator.cpp
+    ../../components/service/persisted_device_state.cpp
+    ../../components/service/persisted_state_store.cpp
     ../../components/service/zigbee_lifecycle_coordinator.cpp
     ../../components/service/device_descriptor_store.cpp
+    ../../components/service/device_name_store.cpp
     ../../components/service/device_locator_registry.cpp
+    ../../components/service/matter_endpoint_registry.cpp
+    ../../components/service/nvs_namespace_registry.cpp
+    ../../components/service/secure_storage_port.cpp
+    ../../components/service/secure_storage_migration.cpp
+    ../../components/service/tls_provisioning_storage_port.cpp
+    ../../components/service/secure_log_redaction.cpp
+    ../../components/service/factory_reset_namespace_erase.cpp
+    ../../components/service/reset_journal_storage_port.cpp
+    ../../components/service/security_bounds.cpp
+    ../../components/service/provisioning_secrets.cpp
+    ../../components/service/admin_verifier.cpp
+    ../../components/service/provisioning_secret_provider.cpp
+    ../../components/service/commissioning_window.cpp
+    ../../components/service/session_store.cpp
+    ../../components/service/login_rate_limiter.cpp
+    ../../components/service/session_security_policy.cpp
+    ../../components/service/gateway_identity_verification.cpp
+    ../../components/service/capability.cpp
+    ../../components/service/route_authorization.cpp
+    ../../components/service/physical_presence_grant.cpp
+    ../../components/service/cert_rotation_state.cpp
     ../../components/service/tuya_fingerprint.cpp
     ../../components/service/tuya_dp_parser.cpp
     ../../components/service/tuya_contact_sensor_plugin.cpp
@@ -65,7 +95,15 @@ set(SERVICE_SOURCES
 )
 
 set(APP_HAL_SOURCES
+    ../../components/app_hal/hal_identity.c
+    ../../components/app_hal/hal_security_state.c
+    ../../components/app_hal/hal_random.c
+    ../../components/app_hal/hal_time.c
+    ../../components/app_hal/hal_tls_certificate_validator.c
+    ../../components/app_hal/hal_button.c
+    ../../components/app_hal/hal_memory.c
     ../../components/app_hal/hal_led.c
+    ../../components/app_hal/hal_matter.c
     ../../components/app_hal/hal_nvs.c
     ../../components/app_hal/hal_ota.c
     ../../components/app_hal/hal_rcp.c
@@ -79,6 +117,7 @@ target_include_directories(app_hal_host
         ../../components/app_hal/include
         ../../components/common/include
 )
+target_compile_definitions(app_hal_host PRIVATE SERVICE_RUNTIME_TEST_HOOKS=1)
 zg_apply_component_compile_policy(app_hal_host)
 
 add_library(service_host STATIC ${SERVICE_SOURCES})
@@ -92,13 +131,22 @@ target_compile_definitions(service_host PUBLIC SERVICE_RUNTIME_TEST_HOOKS=1)
 target_link_libraries(service_host PUBLIC core_host app_hal_host)
 zg_apply_component_compile_policy(service_host)
 
-add_library(web_ui_host STATIC 
+add_library(web_ui_host STATIC
     ../../components/web_ui/web_handler_common.cpp
+    ../../components/web_ui/web_v1_common.cpp
+    ../../components/web_ui/web_route_auth_dispatch.cpp
+    ../../components/web_ui/cert_rotation_self_test.cpp
 )
-target_include_directories(web_ui_host PUBLIC 
+target_include_directories(web_ui_host PUBLIC
     ../../components/web_ui/include
     ../../components/web_ui
 )
+# Plan S6 "Authorization and physical presence" #19: web_route_auth_
+# dispatch.cpp/web_v1_common.cpp now call into service::authorize_read_
+# request()/authorize_mutation_request() (route_authorization.cpp) and
+# capability.hpp -- both part of service_host. PUBLIC so the include
+# paths propagate to every test that links web_ui_host.
+target_link_libraries(web_ui_host PUBLIC service_host)
 zg_apply_component_compile_policy(web_ui_host)
 
 add_executable(test_core_registry test_core_registry.cpp)
@@ -111,6 +159,11 @@ target_link_libraries(test_core_reducer PRIVATE core_host)
 zg_apply_component_compile_policy(test_core_reducer)
 add_test(NAME test_core_reducer COMMAND test_core_reducer)
 
+add_executable(test_service_device_identity_wiring test_service_device_identity_wiring.cpp)
+target_link_libraries(test_service_device_identity_wiring PRIVATE service_host)
+zg_apply_component_compile_policy(test_service_device_identity_wiring)
+add_test(NAME test_service_device_identity_wiring COMMAND test_service_device_identity_wiring)
+
 add_executable(test_core_reducer_device_id test_core_reducer_device_id.cpp)
 target_link_libraries(test_core_reducer_device_id PRIVATE core_host)
 zg_apply_component_compile_policy(test_core_reducer_device_id)
@@ -120,6 +173,202 @@ add_executable(test_device_locator_registry test_device_locator_registry.cpp)
 target_link_libraries(test_device_locator_registry PRIVATE service_host)
 zg_apply_component_compile_policy(test_device_locator_registry)
 add_test(NAME test_device_locator_registry COMMAND test_device_locator_registry)
+
+add_executable(test_device_name_store test_device_name_store.cpp)
+target_link_libraries(test_device_name_store PRIVATE service_host)
+zg_apply_component_compile_policy(test_device_name_store)
+add_test(NAME test_device_name_store COMMAND test_device_name_store)
+
+add_executable(test_service_devices_after_restart test_service_devices_after_restart.cpp)
+target_link_libraries(test_service_devices_after_restart PRIVATE service_host)
+zg_apply_component_compile_policy(test_service_devices_after_restart)
+add_test(NAME test_service_devices_after_restart COMMAND test_service_devices_after_restart)
+
+add_executable(test_service_power_command_order test_service_power_command_order.cpp)
+target_link_libraries(test_service_power_command_order PRIVATE service_host)
+zg_apply_component_compile_policy(test_service_power_command_order)
+add_test(NAME test_service_power_command_order COMMAND test_service_power_command_order)
+
+add_executable(test_service_device_setup test_service_device_setup.cpp)
+target_link_libraries(test_service_device_setup PRIVATE service_host)
+zg_apply_component_compile_policy(test_service_device_setup)
+add_test(NAME test_service_device_setup COMMAND test_service_device_setup)
+
+add_executable(test_service_device_presence test_service_device_presence.cpp)
+target_link_libraries(test_service_device_presence PRIVATE service_host)
+zg_apply_component_compile_policy(test_service_device_presence)
+add_test(NAME test_service_device_presence COMMAND test_service_device_presence)
+
+add_executable(test_matter_endpoint_registry test_matter_endpoint_registry.cpp)
+target_link_libraries(test_matter_endpoint_registry PRIVATE service_host)
+zg_apply_component_compile_policy(test_matter_endpoint_registry)
+add_test(NAME test_matter_endpoint_registry COMMAND test_matter_endpoint_registry)
+
+add_executable(test_matter_endpoint_remap_stability test_matter_endpoint_remap_stability.cpp)
+target_link_libraries(test_matter_endpoint_remap_stability PRIVATE service_host)
+zg_apply_component_compile_policy(test_matter_endpoint_remap_stability)
+add_test(NAME test_matter_endpoint_remap_stability COMMAND test_matter_endpoint_remap_stability)
+
+add_executable(test_state_persistence_migration test_state_persistence_migration.cpp)
+target_link_libraries(test_state_persistence_migration PRIVATE service_host)
+zg_apply_component_compile_policy(test_state_persistence_migration)
+add_test(NAME test_state_persistence_migration COMMAND test_state_persistence_migration)
+
+add_executable(test_persisted_state_store test_persisted_state_store.cpp)
+target_link_libraries(test_persisted_state_store PRIVATE service_host)
+zg_apply_component_compile_policy(test_persisted_state_store)
+add_test(NAME test_persisted_state_store COMMAND test_persisted_state_store)
+
+add_executable(test_nvs_namespace_registry test_nvs_namespace_registry.cpp)
+target_link_libraries(test_nvs_namespace_registry PRIVATE service_host)
+zg_apply_component_compile_policy(test_nvs_namespace_registry)
+add_test(NAME test_nvs_namespace_registry COMMAND test_nvs_namespace_registry)
+
+add_executable(test_secure_storage_port test_secure_storage_port.cpp)
+target_link_libraries(test_secure_storage_port PRIVATE service_host)
+zg_apply_component_compile_policy(test_secure_storage_port)
+add_test(NAME test_secure_storage_port COMMAND test_secure_storage_port)
+
+add_executable(test_hal_security_state test_hal_security_state.cpp)
+target_link_libraries(test_hal_security_state PRIVATE service_host)
+zg_apply_component_compile_policy(test_hal_security_state)
+add_test(NAME test_hal_security_state COMMAND test_hal_security_state)
+
+add_executable(test_secure_storage_migration test_secure_storage_migration.cpp)
+target_link_libraries(test_secure_storage_migration PRIVATE service_host)
+zg_apply_component_compile_policy(test_secure_storage_migration)
+add_test(NAME test_secure_storage_migration COMMAND test_secure_storage_migration)
+
+add_executable(test_tls_provisioning_storage_port test_tls_provisioning_storage_port.cpp)
+target_link_libraries(test_tls_provisioning_storage_port PRIVATE service_host)
+zg_apply_component_compile_policy(test_tls_provisioning_storage_port)
+add_test(NAME test_tls_provisioning_storage_port COMMAND test_tls_provisioning_storage_port)
+
+add_executable(test_secure_log_redaction test_secure_log_redaction.cpp)
+target_link_libraries(test_secure_log_redaction PRIVATE service_host)
+zg_apply_component_compile_policy(test_secure_log_redaction)
+add_test(NAME test_secure_log_redaction COMMAND test_secure_log_redaction)
+
+add_executable(test_factory_reset_namespace_erase test_factory_reset_namespace_erase.cpp)
+target_link_libraries(test_factory_reset_namespace_erase PRIVATE service_host)
+zg_apply_component_compile_policy(test_factory_reset_namespace_erase)
+add_test(NAME test_factory_reset_namespace_erase COMMAND test_factory_reset_namespace_erase)
+
+add_executable(test_reset_journal_storage_port test_reset_journal_storage_port.cpp)
+target_link_libraries(test_reset_journal_storage_port PRIVATE service_host)
+zg_apply_component_compile_policy(test_reset_journal_storage_port)
+add_test(NAME test_reset_journal_storage_port COMMAND test_reset_journal_storage_port)
+
+add_executable(test_security_bounds test_security_bounds.cpp)
+target_link_libraries(test_security_bounds PRIVATE service_host)
+zg_apply_component_compile_policy(test_security_bounds)
+add_test(NAME test_security_bounds COMMAND test_security_bounds)
+
+add_executable(test_hal_random test_hal_random.cpp)
+target_link_libraries(test_hal_random PRIVATE service_host)
+zg_apply_component_compile_policy(test_hal_random)
+add_test(NAME test_hal_random COMMAND test_hal_random)
+
+add_executable(test_provisioning_secrets test_provisioning_secrets.cpp)
+target_link_libraries(test_provisioning_secrets PRIVATE service_host)
+zg_apply_component_compile_policy(test_provisioning_secrets)
+add_test(NAME test_provisioning_secrets COMMAND test_provisioning_secrets)
+
+add_executable(test_hal_time test_hal_time.cpp)
+target_link_libraries(test_hal_time PRIVATE service_host)
+zg_apply_component_compile_policy(test_hal_time)
+add_test(NAME test_hal_time COMMAND test_hal_time)
+
+add_executable(test_admin_verifier test_admin_verifier.cpp)
+target_link_libraries(test_admin_verifier PRIVATE service_host)
+zg_apply_component_compile_policy(test_admin_verifier)
+add_test(NAME test_admin_verifier COMMAND test_admin_verifier)
+
+add_executable(test_provisioning_secret_provider test_provisioning_secret_provider.cpp)
+target_link_libraries(test_provisioning_secret_provider PRIVATE service_host)
+zg_apply_component_compile_policy(test_provisioning_secret_provider)
+add_test(NAME test_provisioning_secret_provider COMMAND test_provisioning_secret_provider)
+
+add_executable(test_commissioning_window test_commissioning_window.cpp)
+target_link_libraries(test_commissioning_window PRIVATE service_host)
+zg_apply_component_compile_policy(test_commissioning_window)
+add_test(NAME test_commissioning_window COMMAND test_commissioning_window)
+
+add_executable(test_login_rate_limiter test_login_rate_limiter.cpp)
+target_link_libraries(test_login_rate_limiter PRIVATE service_host)
+zg_apply_component_compile_policy(test_login_rate_limiter)
+add_test(NAME test_login_rate_limiter COMMAND test_login_rate_limiter)
+
+add_executable(test_session_store test_session_store.cpp)
+target_link_libraries(test_session_store PRIVATE service_host)
+zg_apply_component_compile_policy(test_session_store)
+add_test(NAME test_session_store COMMAND test_session_store)
+
+add_executable(test_session_security_policy test_session_security_policy.cpp)
+target_link_libraries(test_session_security_policy PRIVATE service_host)
+zg_apply_component_compile_policy(test_session_security_policy)
+add_test(NAME test_session_security_policy COMMAND test_session_security_policy)
+
+add_executable(test_gateway_identity_verification test_gateway_identity_verification.cpp)
+target_link_libraries(test_gateway_identity_verification PRIVATE service_host)
+zg_apply_component_compile_policy(test_gateway_identity_verification)
+add_test(NAME test_gateway_identity_verification COMMAND test_gateway_identity_verification)
+
+add_executable(test_capability test_capability.cpp)
+target_link_libraries(test_capability PRIVATE service_host)
+zg_apply_component_compile_policy(test_capability)
+add_test(NAME test_capability COMMAND test_capability)
+
+add_executable(test_route_authorization test_route_authorization.cpp)
+target_link_libraries(test_route_authorization PRIVATE service_host)
+zg_apply_component_compile_policy(test_route_authorization)
+add_test(NAME test_route_authorization COMMAND test_route_authorization)
+
+add_executable(test_web_handlers_auth test_web_handlers_auth.cpp)
+target_link_libraries(test_web_handlers_auth PRIVATE service_host web_ui_host)
+zg_apply_component_compile_policy(test_web_handlers_auth)
+add_test(NAME test_web_handlers_auth COMMAND test_web_handlers_auth)
+
+add_executable(test_hal_button test_hal_button.cpp)
+target_link_libraries(test_hal_button PRIVATE app_hal_host)
+target_compile_definitions(test_hal_button PRIVATE SERVICE_RUNTIME_TEST_HOOKS=1)
+zg_apply_component_compile_policy(test_hal_button)
+add_test(NAME test_hal_button COMMAND test_hal_button)
+
+add_executable(test_physical_presence_grant test_physical_presence_grant.cpp)
+target_link_libraries(test_physical_presence_grant PRIVATE service_host)
+zg_apply_component_compile_policy(test_physical_presence_grant)
+add_test(NAME test_physical_presence_grant COMMAND test_physical_presence_grant)
+
+add_executable(test_cert_rotation_state test_cert_rotation_state.cpp)
+target_link_libraries(test_cert_rotation_state PRIVATE service_host)
+zg_apply_component_compile_policy(test_cert_rotation_state)
+add_test(NAME test_cert_rotation_state COMMAND test_cert_rotation_state)
+
+add_executable(test_hal_tls_certificate_validator test_hal_tls_certificate_validator.cpp)
+target_link_libraries(test_hal_tls_certificate_validator PRIVATE service_host)
+zg_apply_component_compile_policy(test_hal_tls_certificate_validator)
+add_test(NAME test_hal_tls_certificate_validator COMMAND test_hal_tls_certificate_validator)
+
+add_executable(test_common_crc32c test_common_crc32c.cpp ../../components/common/crc32c.cpp)
+target_include_directories(test_common_crc32c PRIVATE ../../components/common/include)
+zg_apply_component_compile_policy(test_common_crc32c)
+add_test(NAME test_common_crc32c COMMAND test_common_crc32c)
+
+add_executable(test_common_base32 test_common_base32.cpp ../../components/common/base32.cpp)
+target_include_directories(test_common_base32 PRIVATE ../../components/common/include)
+zg_apply_component_compile_policy(test_common_base32)
+add_test(NAME test_common_base32 COMMAND test_common_base32)
+
+add_executable(test_common_gateway_id test_common_gateway_id.cpp ../../components/common/gateway_id.cpp)
+target_include_directories(test_common_gateway_id PRIVATE ../../components/common/include)
+zg_apply_component_compile_policy(test_common_gateway_id)
+add_test(NAME test_common_gateway_id COMMAND test_common_gateway_id)
+
+add_executable(test_service_gateway_id test_service_gateway_id.cpp)
+target_link_libraries(test_service_gateway_id PRIVATE service_host)
+zg_apply_component_compile_policy(test_service_gateway_id)
+add_test(NAME test_service_gateway_id COMMAND test_service_gateway_id)
 
 add_executable(test_core_device_id test_core_device_id.cpp)
 target_link_libraries(test_core_device_id PRIVATE core_host)
@@ -266,6 +515,11 @@ target_link_libraries(test_web_handlers_config PRIVATE service_host web_ui_host)
 zg_apply_component_compile_policy(test_web_handlers_config)
 add_test(NAME test_web_handlers_config COMMAND test_web_handlers_config)
 
+add_executable(test_web_handlers_v1 test_web_handlers_v1.cpp)
+target_link_libraries(test_web_handlers_v1 PRIVATE service_host web_ui_host)
+zg_apply_component_compile_policy(test_web_handlers_v1)
+add_test(NAME test_web_handlers_v1 COMMAND test_web_handlers_v1)
+
 add_executable(test_web_handlers_config_post test_web_handlers_config_post.cpp)
 target_link_libraries(test_web_handlers_config_post PRIVATE service_host web_ui_host)
 zg_apply_component_compile_policy(test_web_handlers_config_post)
@@ -359,19 +613,47 @@ target_include_directories(test_mqtt_serializer PRIVATE
     ../../components/mqtt_bridge/include
     ../../components/service/include
     ../../components/core/include
+    ../../components/common/include
 )
 zg_apply_component_compile_policy(test_mqtt_serializer)
 add_test(NAME test_mqtt_serializer COMMAND test_mqtt_serializer)
+
+add_executable(test_mqtt_topics_v1
+    test_mqtt_topics_v1.cpp
+    ../../components/mqtt_bridge/mqtt_topics_v1.cpp
+)
+target_include_directories(test_mqtt_topics_v1 PRIVATE
+    ../../components/mqtt_bridge/include
+)
+zg_apply_component_compile_policy(test_mqtt_topics_v1)
+add_test(NAME test_mqtt_topics_v1 COMMAND test_mqtt_topics_v1)
+
+add_executable(test_mqtt_serializer_v1
+    test_mqtt_serializer_v1.cpp
+    ../../components/mqtt_bridge/mqtt_serializer.cpp
+    ../../components/mqtt_bridge/mqtt_serializer_v1.cpp
+    ../../components/mqtt_bridge/mqtt_topics_v1.cpp
+)
+target_include_directories(test_mqtt_serializer_v1 PRIVATE
+    ../../components/mqtt_bridge/include
+    ../../components/service/include
+    ../../components/core/include
+    ../../components/common/include
+)
+zg_apply_component_compile_policy(test_mqtt_serializer_v1)
+add_test(NAME test_mqtt_serializer_v1 COMMAND test_mqtt_serializer_v1)
 
 add_executable(test_mqtt_discovery
     test_mqtt_discovery.cpp
     ../../components/mqtt_bridge/mqtt_discovery.cpp
     ../../components/mqtt_bridge/mqtt_topics.cpp
+    ../../components/mqtt_bridge/mqtt_topics_v1.cpp
 )
 target_include_directories(test_mqtt_discovery PRIVATE
     ../../components/mqtt_bridge/include
     ../../components/service/include
     ../../components/core/include
+    ../../components/common/include
 )
 zg_apply_component_compile_policy(test_mqtt_discovery)
 add_test(NAME test_mqtt_discovery COMMAND test_mqtt_discovery)
@@ -381,7 +663,9 @@ add_executable(test_mqtt_device_sync
     ../../components/mqtt_bridge/mqtt_bridge.cpp
     ../../components/mqtt_bridge/mqtt_device_sync.cpp
     ../../components/mqtt_bridge/mqtt_topics.cpp
+    ../../components/mqtt_bridge/mqtt_topics_v1.cpp
     ../../components/mqtt_bridge/mqtt_serializer.cpp
+    ../../components/mqtt_bridge/mqtt_serializer_v1.cpp
     ../../components/mqtt_bridge/mqtt_discovery.cpp
 )
 target_include_directories(test_mqtt_device_sync PRIVATE
@@ -392,6 +676,7 @@ target_include_directories(test_mqtt_device_sync PRIVATE
     ../../components/common/include
 )
 target_link_libraries(test_mqtt_device_sync PRIVATE service_host)
+target_compile_definitions(test_mqtt_device_sync PRIVATE MQTT_BRIDGE_TEST_HOOKS=1)
 zg_apply_component_compile_policy(test_mqtt_device_sync)
 add_test(NAME test_mqtt_device_sync COMMAND test_mqtt_device_sync)
 
@@ -401,7 +686,9 @@ add_executable(test_mqtt_bridge_commands
     ../../components/mqtt_bridge/mqtt_discovery.cpp
     ../../components/mqtt_bridge/mqtt_device_sync.cpp
     ../../components/mqtt_bridge/mqtt_topics.cpp
+    ../../components/mqtt_bridge/mqtt_topics_v1.cpp
     ../../components/mqtt_bridge/mqtt_serializer.cpp
+    ../../components/mqtt_bridge/mqtt_serializer_v1.cpp
 )
 target_include_directories(test_mqtt_bridge_commands PRIVATE
     ../../components/mqtt_bridge/include
@@ -419,7 +706,9 @@ add_executable(test_mqtt_runtime_feed
     ../../components/mqtt_bridge/mqtt_bridge.cpp
     ../../components/mqtt_bridge/mqtt_device_sync.cpp
     ../../components/mqtt_bridge/mqtt_topics.cpp
+    ../../components/mqtt_bridge/mqtt_topics_v1.cpp
     ../../components/mqtt_bridge/mqtt_serializer.cpp
+    ../../components/mqtt_bridge/mqtt_serializer_v1.cpp
     ../../components/mqtt_bridge/mqtt_discovery.cpp
 )
 target_include_directories(test_mqtt_runtime_feed PRIVATE
@@ -438,7 +727,9 @@ add_executable(test_mqtt_status_runtime_feed
     ../../components/mqtt_bridge/mqtt_bridge.cpp
     ../../components/mqtt_bridge/mqtt_device_sync.cpp
     ../../components/mqtt_bridge/mqtt_topics.cpp
+    ../../components/mqtt_bridge/mqtt_topics_v1.cpp
     ../../components/mqtt_bridge/mqtt_serializer.cpp
+    ../../components/mqtt_bridge/mqtt_serializer_v1.cpp
     ../../components/mqtt_bridge/mqtt_discovery.cpp
 )
 target_include_directories(test_mqtt_status_runtime_feed PRIVATE
@@ -453,20 +744,46 @@ target_link_libraries(test_mqtt_status_runtime_feed PRIVATE service_host)
 zg_apply_component_compile_policy(test_mqtt_status_runtime_feed)
 add_test(NAME test_mqtt_status_runtime_feed COMMAND test_mqtt_status_runtime_feed)
 
-add_executable(test_matter_device_map
-    test_matter_device_map.cpp
-    ../../components/matter_bridge/matter_device_map.cpp
+add_executable(test_mqtt_resilience
+    test_mqtt_resilience.cpp
+    ../../components/mqtt_bridge/mqtt_bridge.cpp
+    ../../components/mqtt_bridge/mqtt_device_sync.cpp
+    ../../components/mqtt_bridge/mqtt_topics.cpp
+    ../../components/mqtt_bridge/mqtt_topics_v1.cpp
+    ../../components/mqtt_bridge/mqtt_serializer.cpp
+    ../../components/mqtt_bridge/mqtt_serializer_v1.cpp
+    ../../components/mqtt_bridge/mqtt_discovery.cpp
 )
-target_include_directories(test_matter_device_map PRIVATE
-    ../../components/matter_bridge/include
+target_include_directories(test_mqtt_resilience PRIVATE
+    ../../components/mqtt_bridge/include
+    ../../components/service/include
+    ../../components/core/include
+    ../../components/app_hal/include
+    ../../components/common/include
 )
-zg_apply_component_compile_policy(test_matter_device_map)
-add_test(NAME test_matter_device_map COMMAND test_matter_device_map)
+target_compile_definitions(test_mqtt_resilience PRIVATE MQTT_BRIDGE_TEST_HOOKS=1)
+target_link_libraries(test_mqtt_resilience PRIVATE service_host)
+zg_apply_component_compile_policy(test_mqtt_resilience)
+add_test(NAME test_mqtt_resilience COMMAND test_mqtt_resilience)
+
+add_executable(test_legacy_routes_auth
+    test_legacy_routes_auth.cpp
+    ../../components/web_ui/web_route_auth_dispatch.cpp
+    ../../components/web_ui/web_handlers_device.cpp
+    ../../components/web_ui/web_handlers_network.cpp
+    ../../components/web_ui/web_handlers_config.cpp
+    ../../components/web_ui/web_handlers_ota.cpp
+    ../../components/web_ui/web_handlers_rcp.cpp
+)
+target_compile_definitions(test_legacy_routes_auth PRIVATE CONFIG_ZGW_PRODUCTION_PROFILE=1)
+target_compile_options(test_legacy_routes_auth PRIVATE -include ${CMAKE_CURRENT_LIST_DIR}/legacy_routes_host_shim.hpp)
+target_link_libraries(test_legacy_routes_auth PRIVATE service_host web_ui_host)
+zg_apply_component_compile_policy(test_legacy_routes_auth)
+add_test(NAME test_legacy_routes_auth COMMAND test_legacy_routes_auth)
 
 add_executable(test_matter_bridge
     test_matter_bridge.cpp
     ../../components/matter_bridge/matter_bridge.cpp
-    ../../components/matter_bridge/matter_device_map.cpp
 )
 target_include_directories(test_matter_bridge PRIVATE
     ../../components/matter_bridge/include
@@ -481,7 +798,6 @@ add_test(NAME test_matter_bridge COMMAND test_matter_bridge)
 add_executable(test_matter_runtime_feed
     test_matter_runtime_feed.cpp
     ../../components/matter_bridge/matter_bridge.cpp
-    ../../components/matter_bridge/matter_device_map.cpp
 )
 target_include_directories(test_matter_runtime_feed PRIVATE
     ../../components/matter_bridge/include
@@ -497,7 +813,6 @@ add_test(NAME test_matter_runtime_feed COMMAND test_matter_runtime_feed)
 add_executable(test_matter_snapshot_semantics
     test_matter_snapshot_semantics.cpp
     ../../components/matter_bridge/matter_bridge.cpp
-    ../../components/matter_bridge/matter_device_map.cpp
 )
 target_include_directories(test_matter_snapshot_semantics PRIVATE
     ../../components/matter_bridge/include
@@ -512,7 +827,6 @@ add_test(NAME test_matter_snapshot_semantics COMMAND test_matter_snapshot_semant
 add_executable(test_matter_runtime_attach_contract
     test_matter_runtime_attach_contract.cpp
     ../../components/matter_bridge/matter_bridge.cpp
-    ../../components/matter_bridge/matter_device_map.cpp
 )
 target_include_directories(test_matter_runtime_attach_contract PRIVATE
     ../../components/matter_bridge/include
@@ -528,7 +842,6 @@ add_test(NAME test_matter_runtime_attach_contract COMMAND test_matter_runtime_at
 add_executable(test_matter_runtime_robustness
     test_matter_runtime_robustness.cpp
     ../../components/matter_bridge/matter_bridge.cpp
-    ../../components/matter_bridge/matter_device_map.cpp
 )
 target_include_directories(test_matter_runtime_robustness PRIVATE
     ../../components/matter_bridge/include
@@ -543,7 +856,6 @@ add_test(NAME test_matter_runtime_robustness COMMAND test_matter_runtime_robustn
 add_executable(test_matter_runtime_command_loop
     test_matter_runtime_command_loop.cpp
     ../../components/matter_bridge/matter_bridge.cpp
-    ../../components/matter_bridge/matter_device_map.cpp
 )
 target_include_directories(test_matter_runtime_command_loop PRIVATE
     ../../components/matter_bridge/include

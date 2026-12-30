@@ -84,5 +84,5 @@ void test_hal_mqtt_contract(void) {
     TEST_ASSERT_TRUE(start_status == HAL_MQTT_STATUS_OK || start_status == HAL_MQTT_STATUS_FAILED);
     const hal_mqtt_status_t subscribe_status = hal_mqtt_subscribe("zigbee-gateway/devices/+/config", 1);
     TEST_ASSERT_TRUE(subscribe_status == HAL_MQTT_STATUS_OK || subscribe_status == HAL_MQTT_STATUS_FAILED);
-    (void)hal_mqtt_stop();
+    (void)hal_mqtt_release_resources();
 }

@@ -14,7 +14,11 @@
 #include "core_event_bus.hpp"
 #include "core_registry.hpp"
 #include "device_descriptor_store.hpp"
+#include "device_name_store.hpp"
+#include "device_locator_registry.hpp"
 #include "device_manager.hpp"
+#include "device_presence_monitor.hpp"
+#include "device_setup_coordinator.hpp"
 #include "tuya_init_coordinator.hpp"
 #include "tuya_translator.hpp"
 #include "effect_executor.hpp"
@@ -45,7 +49,6 @@ public:
     static constexpr std::size_t kEventQueueCapacity = 32;
     static constexpr std::size_t kNetworkResultQueueCapacity = OperationResultStore::kNetworkResultQueueCapacity;
     static constexpr std::size_t kNetworkScanMaxRecords = service::kNetworkScanMaxRecords;
-    static constexpr uint8_t kMaxAutoconnectRetries = 5U;
 
     using RuntimeStats = service::RuntimeStats;
     using ConfigWriteRequest = service::ConfigWriteRequest;
@@ -93,7 +96,28 @@ public:
     OtaSubmitStatus post_ota_start(const OtaStartRequest& request) noexcept override;
     RcpUpdateSubmitStatus post_rcp_update_start(const RcpUpdateRequest& request) noexcept override;
     bool post_open_join_window(uint32_t request_id, uint16_t duration_seconds) noexcept override;
-    bool post_zigbee_join_candidate(uint16_t short_addr) noexcept;
+    bool post_zigbee_device_found(uint16_t short_addr, const core::DeviceId& device_id) noexcept;
+    void post_zigbee_device_checked(uint16_t short_addr, bool answered, bool always_listens) noexcept;
+    void post_zigbee_device_unavailable(uint16_t short_addr) noexcept;
+    bool post_zigbee_join_candidate(uint16_t short_addr, const core::DeviceId& device_id) noexcept;
+    DeviceLocatorRegistry& device_locator_registry() noexcept { return device_locator_registry_; }
+    // Looks up the DeviceId currently mapped to short_addr in the locator
+    // registry; returns an invalid (default) DeviceId when unresolved. Used
+    // by hal_event_adapter.cpp and internally so every device-scoped event
+    // built after a successful join carries its resolved identity.
+    core::DeviceId resolve_device_id_for_short_addr(uint16_t short_addr) noexcept override;
+    DeviceIdResolveStatus resolve_short_addr_for_device_id_hex(
+        const char* device_id_hex, uint16_t* out_short_addr) noexcept override;
+    DeviceNameResult set_device_name(const char* device_id_hex, const char* name) noexcept override;
+    bool get_device_name(const char* device_id_hex, char* out, std::size_t out_capacity) const noexcept override;
+    void post_zigbee_device_endpoint(
+        uint32_t correlation_id,
+        uint16_t short_addr,
+        uint8_t endpoint,
+        const uint16_t* server_clusters,
+        uint8_t count) noexcept;
+    // Runtime task only.
+    void note_periodic_readings(uint16_t short_addr) noexcept { reporting_manager_.expect_readings(short_addr); }
     bool post_zigbee_interview_result(
         uint32_t correlation_id,
         uint16_t short_addr,
@@ -124,6 +148,7 @@ public:
     bool build_network_api_snapshot(NetworkApiSnapshot* out) const noexcept override;
     bool build_config_api_snapshot(ConfigApiSnapshot* out) const noexcept override;
     bool build_ota_api_snapshot(OtaApiSnapshot* out) const noexcept override;
+    bool is_ota_in_progress() const noexcept override;
     bool build_rcp_update_api_snapshot(RcpUpdateApiSnapshot* out) const noexcept override;
     bool build_mqtt_bridge_snapshot(MqttBridgeSnapshot* out) const noexcept override;
     bool build_matter_bridge_snapshot(MatterBridgeSnapshot* out) const noexcept override;
@@ -135,11 +160,13 @@ public:
     NetworkOperationPollStatus get_network_operation_poll_status(uint32_t request_id) const noexcept override;
     OtaPollStatus get_ota_poll_status(uint32_t request_id) const noexcept override;
     RcpUpdatePollStatus get_rcp_update_poll_status(uint32_t request_id) const noexcept override;
+    OperationStatusSnapshot poll_operation_status(uint32_t request_id) const noexcept override;
     bool is_scan_request_queued(uint32_t request_id) const noexcept override;
     bool is_scan_request_in_progress(uint32_t request_id) const noexcept override;
     bool initialize_hal_adapter() noexcept override;
     bool start_provisioning_ap(const char* ssid, const char* password) noexcept override;
     BootAutoconnectResult autoconnect_from_saved_credentials() noexcept override;
+    void post_network_down() noexcept;
     bool has_saved_wifi_credentials() noexcept;
     void mark_wifi_credentials_available() noexcept;
     bool ensure_zigbee_started() noexcept;
@@ -149,6 +176,8 @@ public:
 
     void set_capabilities(const RuntimeCapabilities& capabilities) noexcept override;
     RuntimeCapabilities capabilities() const noexcept override;
+
+    common::GatewayId gateway_id() const noexcept override;
 
     RuntimeStats stats() const noexcept;
     ConfigSnapshot config_snapshot() const noexcept;
@@ -189,7 +218,7 @@ private:
     void note_ota_poll_status(uint32_t request_id, OtaPollStatus status) noexcept;
     void note_rcp_update_poll_status(uint32_t request_id, RcpUpdatePollStatus status) noexcept;
     void apply_managers(const core::CoreEvent& event) noexcept;
-    void execute_effects(const core::CoreEffectList& effects) noexcept;
+    void execute_effects(const core::CoreEffectList& effects, bool save_later) noexcept;
     bool drain_command_requests() noexcept;
     bool drain_command_results() noexcept;
     bool drain_nvs_writes() noexcept;
@@ -208,8 +237,12 @@ private:
     bool request_join_window_open(uint16_t duration_seconds) noexcept;
     void process_zigbee_network_policy(uint32_t now_ms) noexcept;
     void set_join_window_cache(bool open, uint16_t seconds_left) noexcept;
-    void request_device_identity_read(uint16_t short_addr) noexcept;
     bool try_tuya_translate(const ZigbeeRawAttributeReport& report, uint32_t now_ms) noexcept;
+    void forget_short_addr(uint16_t short_addr) noexcept;
+    void note_device_heard(uint16_t short_addr) noexcept;
+    void note_device_doubt(uint16_t short_addr) noexcept;
+    ReportingManager::OccupancyPolicy occupancy_policy() const noexcept;
+    std::size_t release_due_occupancy() noexcept;
     bool try_execute_tuya_on_off(const core::CoreEffect& effect, bool* routed) noexcept;
     void maybe_start_tuya_init(uint16_t short_addr) noexcept;
     bool try_route_tuya_init_result(const core::CoreCommandResult& result) noexcept;
@@ -252,6 +285,14 @@ private:
     void notify_read_models_from_config_cache() noexcept;
     void reload_config_bootstrap_state() noexcept;
     bool drain_mqtt_status_update() noexcept;
+    // Allocates a Matter endpoint (plan S4 #20/#23) for every online device
+    // whose capability class is now known and persists immediately if any
+    // new allocation happened, before the read-model snapshot that Matter
+    // bridge consumes is rebuilt. See docs/architecture/MATTER_ENDPOINT_IDENTITY.md.
+    void sync_matter_endpoint_allocations() noexcept;
+    // Two-phase Matter endpoint removal (plan S4 #24), triggered from
+    // apply_managers() on kDeviceLeft.
+    void handle_matter_endpoint_removal_on_device_left(const core::DeviceId& leaving_device_id) noexcept;
 
     // CoreRegistry is owned by ServiceRuntime; managers must consume prepared
     // runtime state fragments instead of reading snapshots directly.
@@ -279,11 +320,22 @@ private:
     mutable RuntimeLock worker_start_lock_{};
     mutable RuntimeLock capabilities_lock_{};
     RuntimeCapabilities capabilities_{};
+    // Resolved once at construction (see the constructor body) and never
+    // reassigned afterward, so no lock is needed for reads.
+    common::GatewayId gateway_id_{};
+    std::atomic<bool> network_down_undelivered_{false};
     OperationResultStore operation_result_store_{};
+    // Must be declared (and therefore constructed) before
+    // read_model_coordinator_, which holds a reference to it.
+    MatterEndpointRegistry matter_endpoint_registry_{};
     ReadModelCoordinator read_model_coordinator_;
     StatePersistenceCoordinator state_persistence_coordinator_;
     ZigbeeLifecycleCoordinator zigbee_lifecycle_coordinator_;
+    DeviceSetupCoordinator device_setup_coordinator_{};
+    DevicePresenceMonitor device_presence_monitor_{};
     DeviceDescriptorStore device_descriptor_store_{};
+    DeviceNameStore device_name_store_{};
+    DeviceLocatorRegistry device_locator_registry_{};
     TuyaTranslator tuya_translator_{};
     TuyaInitCoordinator tuya_init_coordinator_{};
 

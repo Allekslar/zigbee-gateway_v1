@@ -140,6 +140,9 @@ std::size_t CoreCommandDispatcher::expire_timeouts(
         }
 
         const uint32_t age = now_ms - entry.command.issued_at_ms;
+        if (static_cast<int32_t>(age) < 0) {
+            continue;  // issued after the caller read the clock
+        }
         if (age < timeout_ms) {
             continue;
         }

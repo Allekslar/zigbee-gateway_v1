@@ -25,6 +25,9 @@ constexpr std::size_t kStaticChunkedThresholdBytes = 4096U;
 constexpr std::size_t kStaticChunkSizeBytes = 1024U;
 
 #ifdef ESP_PLATFORM
+// Plain-HTTP listener only -- see the guard at its single call site in
+// send_embedded_file() for why this must never be installed on HTTPS.
+#if !defined(CONFIG_ZGW_PRODUCTION_PROFILE) || !CONFIG_ZGW_PRODUCTION_PROFILE
 constexpr TickType_t kStaticSendRetryDelayTicks = pdMS_TO_TICKS(25);
 constexpr uint32_t kStaticSendTimeoutRetryLimit = 4U;
 
@@ -72,7 +75,8 @@ int static_asset_send_with_retry(httpd_handle_t hd, int sockfd, const char* buf,
 
     return HTTPD_SOCK_ERR_FAIL;
 }
-#endif
+#endif  // !CONFIG_ZGW_PRODUCTION_PROFILE
+#endif  // ESP_PLATFORM
 
 extern const uint8_t index_html_gz_start[] asm("_binary_index_html_gz_start");
 extern const uint8_t index_html_gz_end[] asm("_binary_index_html_gz_end");
@@ -134,6 +138,23 @@ esp_err_t send_embedded_file(
     int sockfd = -1;
 #ifdef ESP_PLATFORM
     sockfd = httpd_req_to_sockfd(req);
+    // The EAGAIN/EINTR retry override writes with raw send() on the socket.
+    // That is correct for the plain-HTTP development listener, where it IS
+    // the transport, but catastrophic on the production HTTPS listener:
+    // esp_https_server installs its own send hook routing through
+    // esp_tls_conn_write(), so replacing it emits the HTTP response as
+    // plaintext INSIDE an established TLS connection. Clients then fail
+    // reading the reply with "wrong version number" -- observed on real
+    // hardware as a deterministic 5/5 failure on `/`, `/index.html` and
+    // `/app.js` while every `/api/v1/*` route (which never installs the
+    // override) answered normally on the same connection parameters. The
+    // whole bundled Web UI was therefore unreachable over HTTPS, which is
+    // the only transport the production profile serves.
+    //
+    // Guarded on the same symbol web_server.cpp uses to choose the
+    // listener, so the override applies exactly where it is safe. On
+    // HTTPS the esp_tls write path handles partial writes itself.
+#if !defined(CONFIG_ZGW_PRODUCTION_PROFILE) || !CONFIG_ZGW_PRODUCTION_PROFILE
     if (sockfd >= 0) {
         const esp_err_t override_result =
             httpd_sess_set_send_override(req->handle, sockfd, &static_asset_send_with_retry);
@@ -147,10 +168,13 @@ esp_err_t send_embedded_file(
         }
     }
 #endif
+#endif
     (void)httpd_resp_set_type(req, content_type);
     (void)httpd_resp_set_hdr(req, "Cache-Control", cache_control);
     (void)httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     (void)httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
+    // Second line of defence against markup injected through displayed data.
+    (void)httpd_resp_set_hdr(req, "Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'");
     const bool use_chunked_send = file_size > kStaticChunkedThresholdBytes;
     const esp_err_t send_result = use_chunked_send
         ? send_embedded_file_chunked(req, start, file_size, sockfd)

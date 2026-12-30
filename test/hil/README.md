@@ -42,8 +42,8 @@ scripts/run_gateway_zigbee_smoke.sh
 MQTT broker HIL smoke:
 
 ```bash
-MQTT_HOST=192.168.178.65 \
-GW_BASE_URL=http://192.168.178.171 \
+MQTT_HOST=<mqtt-host> \
+GW_BASE_URL=http://<gateway> \
 MQTT_USER=... \
 MQTT_PASS=... \
 scripts/run_gateway_mqtt_hil_smoke.sh
@@ -52,7 +52,7 @@ scripts/run_gateway_mqtt_hil_smoke.sh
 Matter bridge runtime HIL smoke:
 
 ```bash
-GW_BASE_URL=http://192.168.178.171 \
+GW_BASE_URL=http://<gateway> \
 JOIN_SECONDS=30 \
 MATTER_LOOP_CYCLES=2 \
 POWER_READY_SEC=30 \
@@ -63,7 +63,7 @@ scripts/run_gateway_matter_hil_smoke.sh
 Useful environment variables:
 
 ```bash
-GW_BASE_URL=http://192.168.178.171 \
+GW_BASE_URL=http://<gateway> \
 JOIN_SECONDS=30 \
 POWER_READY_SEC=30 \
 POWER_RETRY_SEC=3 \
@@ -73,8 +73,8 @@ scripts/run_gateway_zigbee_smoke.sh
 Useful environment variables for MQTT broker smoke:
 
 ```bash
-GW_BASE_URL=http://192.168.178.171 \
-MQTT_HOST=192.168.178.65 \
+GW_BASE_URL=http://<gateway> \
+MQTT_HOST=<mqtt-host> \
 MQTT_PORT=1883 \
 MQTT_USER=... \
 MQTT_PASS=... \
@@ -90,7 +90,7 @@ scripts/run_gateway_mqtt_hil_smoke.sh
 Useful environment variables for Matter bridge runtime smoke:
 
 ```bash
-GW_BASE_URL=http://192.168.178.171 \
+GW_BASE_URL=http://<gateway> \
 JOIN_SECONDS=30 \
 MATTER_LOOP_CYCLES=2 \
 POWER_READY_SEC=30 \
@@ -166,13 +166,21 @@ The OTA firmware binary must be served over HTTPS with support for HTTP Range re
 **Do not use Python's `SimpleHTTPRequestHandler`** — it does not support Range requests,
 which causes `MBEDTLS_ERR_SSL_BAD_INPUT_DATA` failures at the `get_img_desc` stage.
 
-Generate server certificate (one-time, or when server IP changes):
+Generate the server key and certificate (one-time, or when the server IP changes). They must be
+signed by the CA whose certificate is embedded in the firmware. `OTA_KEYS` is the folder with the
+private keys, outside the repository (see [OTA_RELEASE.md](../../docs/releases/OTA_RELEASE.md)):
 
 ```bash
+OTA_KEYS="$HOME/zigbee-gateway-ota-keys"
+mkdir -p certs
+cp "$OTA_KEYS/ota_ca_cert.pem" certs/ca-cert.pem
+(umask 077; openssl ecparam -name prime256v1 -genkey -noout -out certs/server-key.pem)
+openssl req -new -key certs/server-key.pem -subj "/CN=zigbee-gateway-ota-server" -out certs/server.csr
 openssl x509 -req -in certs/server.csr \
-  -CA certs/ca-cert.pem -CAkey certs/ca-key.pem -CAcreateserial \
-  -out certs/server-cert.pem -days 365 \
-  -extfile <(printf "subjectAltName=IP:<WINDOWS_LAN_IP>,IP:<WSL2_IP>,IP:127.0.0.1\nbasicConstraints=CA:FALSE")
+  -CA "$OTA_KEYS/ota_ca_cert.pem" -CAkey "$OTA_KEYS/ota_ca_key.pem" \
+  -set_serial "0x$(openssl rand -hex 16)" \
+  -out certs/server-cert.pem -days 825 -sha256 \
+  -extfile <(printf "subjectAltName=IP:<WINDOWS_LAN_IP>,IP:<WSL2_IP>,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth")
 ```
 
 Start nginx:
@@ -225,7 +233,7 @@ python3 scripts/generate_ota_manifest.py \
   --board zigbee-gateway-esp32c6 \
   --chip-target esp32c6 \
   --min-schema 3 \
-  --signing-key test/fixtures/ota_manifest_test_private.pem \
+  --signing-key "$OTA_KEYS/ota_release_v1_key.pem" \
   --signature-key-id ota-release-v1 \
   --output dist/ota/staging/ota-hil-b/ota-manifest.json
 ```
@@ -250,7 +258,7 @@ device will return to the base firmware on its own after reboot — but the stag
 waits for `stage=idle` before that rollback happens, so staging passes cleanly.
 
 The smoke test submits the OTA URL without a manifest, so it does not test signature
-verification. Run it as a basic connectivity/download/reboot check independently of staging.
+verification and needs firmware built with `CONFIG_ZGW_OTA_ALLOW_HTTP_URLS_FOR_TESTING=y`. Run it as a basic connectivity/download/reboot check independently of staging.
 
 **Required order per test session:**
 
@@ -272,7 +280,7 @@ Staging `tampered-signature` runs after `success` because it only tests API-leve
 ### Running the smoke test
 
 ```bash
-GATEWAY_BASE_URL=http://192.168.178.171 \
+GATEWAY_BASE_URL=http://<gateway> \
 OTA_URL="https://<WINDOWS_LAN_IP>:8443/staging/ota-hil-b/zigbee_gateway.bin" \
 EXPECTED_VERSION=ota-hil-b \
 OTA_POLL_TIMEOUT_SEC=180 \
@@ -284,7 +292,7 @@ bash scripts/run_gateway_ota_hil_smoke.sh
 
 ```bash
 # Success scenario
-GATEWAY_BASE_URL=http://192.168.178.171 \
+GATEWAY_BASE_URL=http://<gateway> \
 OTA_MANIFEST_PATH=dist/ota/staging/ota-hil-b/ota-manifest.json \
 SCENARIO=success \
 LOG_PATH=gateway-ota-signoff.log \
@@ -293,7 +301,7 @@ REBOOT_TIMEOUT_SEC=120 \
 bash scripts/run_gateway_ota_staging_hil.sh
 
 # Tampered-signature rejection (no reflash needed after success)
-GATEWAY_BASE_URL=http://192.168.178.171 \
+GATEWAY_BASE_URL=http://<gateway> \
 OTA_MANIFEST_PATH=dist/ota/staging/ota-hil-b/ota-manifest.json \
 SCENARIO=tampered-signature \
 LOG_PATH=gateway-ota-signoff.log \

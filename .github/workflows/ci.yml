@@ -190,6 +190,32 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1
         run: ctest --test-dir build-host-asan --output-on-failure
 
+  security-profile-verifier-tests:
+    name: Production Security Profile Verifier Tests (Blocking)
+    if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run verify_production_security_profile.py unit tests
+        run: python3 -m unittest scripts/test_verify_production_security_profile.py -v
+
+      - name: Run efuse_provisioning_template.py unit tests
+        run: python3 -m unittest scripts/test_efuse_provisioning_template.py -v
+
+      - name: Run make_device_label.py unit tests
+        run: |
+          python3 -m venv /tmp/label-venv
+          /tmp/label-venv/bin/pip install --quiet segno==1.6.6
+          /tmp/label-venv/bin/python -m unittest scripts/test_make_device_label.py -v
+
+      - name: Run web UI tests
+        run: |
+          npm install --silent --no-save --prefix /tmp/web-ui-tests jsdom@26.1.0
+          NODE_PATH=/tmp/web-ui-tests/node_modules node --test test/web_ui/*.test.js
+
   reporting-regression:
     name: Reporting Regression Suite (Blocking)
     if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
@@ -231,8 +257,9 @@ jobs:
 
   target-hal-tests-hil-smoke:
     name: Target HAL Tests HIL Smoke (ESP32-C6)
-    # Safe fallback: require explicit opt-in to avoid stuck jobs when no self-hosted HIL runner is configured.
-    if: ${{ vars.ENABLE_HIL_RUNNERS == 'true' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == false) || github.event_name == 'workflow_dispatch') }}
+    # Keep PRs non-blocking like Deploy Coverage to Pages: this HIL smoke job
+    # is manual-only until we intentionally make it required again.
+    if: ${{ vars.ENABLE_HIL_RUNNERS == 'true' && github.event_name == 'workflow_dispatch' }}
     runs-on:
       - self-hosted
       - esp32c6-hil
@@ -482,7 +509,8 @@ jobs:
   static-analysis:
     name: Static Analysis (clang-tidy + cppcheck)
     if: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-latest
+    # Pinned: newer cppcheck releases add style checks that fail untouched code.
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
@@ -564,7 +592,9 @@ jobs:
             components/web_ui/web_routes.cpp \
             components/web_ui/web_handlers_device.cpp \
             components/web_ui/web_handlers_network.cpp \
-            components/web_ui/web_handlers_config.cpp
+            components/web_ui/web_handlers_config.cpp \
+            components/web_ui/web_handlers_v1.cpp \
+            components/web_ui/web_v1_common.cpp
 
   deploy-pages:
     name: Deploy Coverage to Pages

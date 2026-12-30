@@ -135,6 +135,33 @@ static bool configure_tls_trust(
     }
 }
 
+// Reads the image back from flash, so this covers what will actually boot.
+static bool written_image_matches_sha256(const char* expected_hex, uint32_t image_len) {
+    unsigned char expected[32];
+    size_t expected_len = 0U;
+    const esp_partition_t* partition = esp_ota_get_next_update_partition(NULL);
+    if (!decode_hex_string(expected_hex, expected, sizeof(expected), &expected_len) ||
+        expected_len != sizeof(expected) || partition == NULL || image_len == 0U || image_len > partition->size) {
+        return false;
+    }
+
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    bool ok = mbedtls_sha256_starts(&sha, 0) == 0;
+    unsigned char buffer[512];
+    for (uint32_t offset = 0U; ok && offset < image_len;) {
+        const uint32_t remaining = image_len - offset;
+        const size_t chunk = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+        ok = esp_partition_read(partition, offset, buffer, chunk) == ESP_OK &&
+             mbedtls_sha256_update(&sha, buffer, chunk) == 0;
+        offset += (uint32_t)chunk;
+    }
+    unsigned char digest[32] = {0};
+    ok = ok && mbedtls_sha256_finish(&sha, digest) == 0;
+    mbedtls_sha256_free(&sha);
+    return ok && memcmp(digest, expected, sizeof(digest)) == 0;
+}
+
 static uint32_t heap_largest_block_8bit(void) {
     return (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
 }
@@ -491,6 +518,8 @@ int __attribute__((weak)) hal_ota_platform_perform_https_update(
             out_result->image_size_known = true;
         }
     }
+    ESP_LOGI(kOtaTag, "HTTPS OTA download ended err=%s min_free_heap_since_boot=%" PRIu32, esp_err_to_name(err),
+             (uint32_t)esp_get_minimum_free_heap_size());
 
     if (err != ESP_OK) {
         capture_transport_diag(&http_diag, handle, err, OTA_FAILURE_STAGE_PERFORM, out_result);
@@ -503,6 +532,15 @@ int __attribute__((weak)) hal_ota_platform_perform_https_update(
     if (!esp_https_ota_is_complete_data_received(handle)) {
         capture_transport_diag(&http_diag, handle, ESP_FAIL, OTA_FAILURE_STAGE_COMPLETE_DATA, out_result);
         (void)esp_https_ota_abort(handle);
+        out_result->status = HAL_OTA_HTTPS_STATUS_VERIFY_FAILED;
+        return -1;
+    }
+
+    if (request->expected_sha256_hex != NULL &&
+        !written_image_matches_sha256(request->expected_sha256_hex, out_result->bytes_read)) {
+        ESP_LOGE(kOtaTag, "Image rejected: SHA-256 does not match the manifest");
+        (void)esp_https_ota_abort(handle);
+        out_result->failure_stage = (uint8_t)OTA_FAILURE_STAGE_COMPLETE_DATA;
         out_result->status = HAL_OTA_HTTPS_STATUS_VERIFY_FAILED;
         return -1;
     }

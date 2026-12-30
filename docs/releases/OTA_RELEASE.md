@@ -36,6 +36,55 @@ Gateway firmware now trusts two manifest public keys:
 - `ota-release-v1`: current active release key
 - `ota-release-v2`: next release key used for rotation
 
+The firmware holds only the public halves:
+
+| File in `components/app_hal/` | Contents |
+|---|---|
+| `ota_release_manifest_pub.pem` | public key `ota-release-v1` |
+| `ota_release_manifest_pub_next.pem` | public key `ota-release-v2` |
+| `ota_server_root_ca.pem` | CA certificate that signs the update server's TLS certificate |
+
+The private keys are never committed. The release owner keeps them in a folder outside the
+repository, called `$OTA_KEYS` below, with an offline backup:
+
+- Losing the key for one key id: sign with the other one and ship an update that replaces the lost key.
+- Losing both signing keys: devices in the field can only be updated over the cable.
+- Losing the CA key: existing server certificates keep working, but no new ones can be issued. Ship an update with a new CA before the server address changes.
+- A leaked CA key or update server key: ship an update with a new CA. The gateway does not check certificate dates or revocation, so a stolen server certificate stays accepted until the CA is replaced. The attacker still cannot install firmware without a signing key.
+- A leaked signing key: ship an update, signed with the other key, that removes it.
+
+The keys in `test/fixtures` are public and must never be trusted by firmware.
+`scripts/check_ota_trust_config.sh` fails if one of them is embedded, if both key ids hold the
+same key, if an embedded file holds more than one PEM block (for example a private key), or if the
+CA certificate expires within a year.
+
+### Create your own keys
+
+A fork needs its own keys, because it cannot sign for the ones in this repository.
+
+```bash
+umask 077
+OTA_KEYS="$HOME/zigbee-gateway-ota-keys"
+mkdir "$OTA_KEYS"
+for id in v1 v2; do
+  openssl ecparam -name prime256v1 -genkey -noout -out "$OTA_KEYS/ota_release_${id}_key.pem"
+done
+openssl ec -in "$OTA_KEYS/ota_release_v1_key.pem" -pubout > components/app_hal/ota_release_manifest_pub.pem
+openssl ec -in "$OTA_KEYS/ota_release_v2_key.pem" -pubout > components/app_hal/ota_release_manifest_pub_next.pem
+
+openssl ecparam -name prime256v1 -genkey -noout -out "$OTA_KEYS/ota_ca_key.pem"
+openssl req -x509 -new -key "$OTA_KEYS/ota_ca_key.pem" -sha256 -days 7300 \
+  -subj "/CN=zigbee-gateway-ota-ca" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -out "$OTA_KEYS/ota_ca_cert.pem"
+cat "$OTA_KEYS/ota_ca_cert.pem" > components/app_hal/ota_server_root_ca.pem
+```
+
+To issue the update server's certificate, see [test/hil/README.md](../../test/hil/README.md).
+A device that runs firmware with other keys rejects updates signed with the new ones, so the
+first firmware with new keys is installed over the cable.
+
 Rotation rules:
 
 1. Ship firmware that trusts both `ota-release-v1` and `ota-release-v2`.
@@ -58,7 +107,7 @@ python3 ./scripts/package_ota_release.py \
   --output-dir dist/ota \
   --artifact-base-url https://staging.example.com/ota \
   --channel staging \
-  --signing-key test/fixtures/ota_manifest_test_private.pem \
+  --signing-key "$OTA_KEYS/ota_release_v1_key.pem" \
   --signature-key-id ota-release-v1
 ```
 
@@ -70,7 +119,7 @@ python3 ./scripts/package_ota_release.py \
   --output-dir dist/ota \
   --artifact-base-url https://staging.example.com/ota \
   --channel staging \
-  --signing-key test/fixtures/ota_manifest_test_private_next.pem \
+  --signing-key "$OTA_KEYS/ota_release_v2_key.pem" \
   --signature-key-id ota-release-v2
 ```
 
@@ -93,7 +142,7 @@ python3 ./scripts/promote_ota_release.py \
   --target-channel production \
   --version ota-hil-b \
   --artifact-base-url https://updates.example.com/ota \
-  --signing-key test/fixtures/ota_manifest_test_private.pem \
+  --signing-key "$OTA_KEYS/ota_release_v1_key.pem" \
   --signature-key-id ota-release-v1
 ```
 

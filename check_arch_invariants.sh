@@ -240,6 +240,46 @@ run_checks() {
         'DeviceId device_id' \
         "CoreCommand must carry a DeviceId field (FD-01)"
 
+    check_absent "INV-H006" "high" "components/service" \
+        'reinterpret_cast<[^>]*core::CoreState' \
+        "no new code may reinterpret_cast/blob a raw core::CoreState for persistence (INV-PERS-01); use persisted_device_state.hpp's explicit to_payload()/apply_payload() conversion instead"
+    check_present "INV-H006" "high" "components/service/include/persisted_device_state.hpp" \
+        'PersistedStatePayload to_payload' \
+        "the explicit versioned persistence conversion (to_payload) must exist"
+    check_present "INV-H006" "high" "components/service/include/persisted_state_store.hpp" \
+        'kLoaded' \
+        "the two-generation persisted state store (PersistedStateStore) must exist"
+
+    check_absent "INV-H007" "high" "components/common/gateway_id.cpp" \
+        'esp_efuse|esp_mac\.h|ESP_PLATFORM|#include[[:space:]]+"esp_' \
+        "GatewayId formatting (components/common) must stay ESP-IDF-free (FD-17 S4 slice); the factory base MAC read belongs at the HAL boundary (hal_identity.c)"
+    check_absent "INV-H007" "high" "components/common/include/gateway_id.hpp" \
+        'esp_efuse|esp_mac\.h|ESP_PLATFORM|#include[[:space:]]+"esp_' \
+        "GatewayId formatting (components/common) must stay ESP-IDF-free (FD-17 S4 slice); the factory base MAC read belongs at the HAL boundary (hal_identity.c)"
+    check_present "INV-H007" "high" "components/app_hal/hal_identity.c" \
+        'esp_efuse_mac_get_default' \
+        "hal_identity.c must own the ESP-IDF factory base MAC read (FD-17 S4 slice)"
+
+    check_present "INV-H008" "high" "components/service/include/matter_endpoint_registry.hpp" \
+        'class[[:space:]]+MatterEndpointRegistry' \
+        "DeviceId-keyed Matter endpoint allocator (plan S4 #20/#23/#24) must exist"
+    check_absent "INV-H008" "high" "components/matter_bridge" \
+        'MatterEndpointMapEntry|kMatterEndpointTemperature|kMatterEndpointOccupancy|kMatterEndpointContact|set_endpoint_map' \
+        "Matter bridge must not contain a class-wide fixed endpoint fallback (plan S4 #22/#25); endpoint resolution is DeviceId-keyed and service-owned"
+    check_present "INV-H008" "high" "components/service/include/matter_runtime_api.hpp" \
+        'uint16_t endpoint' \
+        "MatterBridgeDeviceSnapshot must carry a resolved, service-computed endpoint field"
+    check_present "INV-H008" "high" "components/app_hal/include/hal_matter.h" \
+        'hal_matter_remove_endpoint' \
+        "HAL Matter adapter must expose a tombstone/removal primitive for the S4 two-phase endpoint removal protocol (plan S4 #24)"
+
+    check_present "INV-H010" "high" "components/web_ui/include/web_routes.hpp" \
+        'register_web_routes_v1[[:space:]]*\(' \
+        "the versioned /api/v1 route contract (plan S4 HTTP #1-#5) must exist"
+    check_absent "INV-H010" "high" "main/app_main.cpp" \
+        'register_web_routes_v1|register_capabilities_routes_v1|register_device_routes_v1|register_network_routes_v1|register_config_routes_v1|register_ota_routes_v1|register_rcp_routes_v1|register_operations_routes_v1' \
+        "plan S4 required changes #28/#29: S4 must not register production /api/v1 routes; S6 owns the first production registration path. A partially completed S4/S5 image with this path enabled is NON-RELEASABLE."
+
     check_absent "INV-M001" "medium" "components/app_hal/hal_wifi.c" \
         'calloc[[:space:]]*\(|free[[:space:]]*\(' \
         "hal_wifi scan hot path must not use calloc/free"

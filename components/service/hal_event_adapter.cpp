@@ -3,6 +3,10 @@
 
 #include "hal_event_adapter_internal.hpp"
 
+#include <array>
+#include <cstddef>
+
+#include "device_id.hpp"
 #include "hal_nvs.h"
 #include "hal_wifi.h"
 #include "hal_zigbee.h"
@@ -52,6 +56,30 @@ ZigbeeResult map_service_zigbee_result(hal_zigbee_result_t result) noexcept {
     }
 }
 
+// Builds a core::DeviceId from a HAL-supplied IEEE address. Returns an
+// invalid (default) DeviceId when ieee_addr is null -- the caller's identity
+// remains unresolved for this occurrence (FD-01), which the Core reducer's
+// legacy short_addr fallback handles safely (see core_reducer.cpp).
+//
+// Byte order: taken as-is from the HAL boundary (index 0 -> DeviceId byte 0),
+// matching this file's existing IEEE-address logging convention
+// (hal_zigbee.c's log_ieee_addr prints ieee_addr[0..7] unreversed). This has
+// not been verified against real ESP-Zigbee stack byte-order documentation
+// or hardware (no ESP-IDF toolchain available in the environment this was
+// written in); if a real device's persisted DeviceId does not match its
+// printed IEEE address, correct the byte order here -- this is the only
+// place it needs to change.
+core::DeviceId build_device_id_from_ieee(const uint8_t* ieee_addr) noexcept {
+    if (ieee_addr == nullptr) {
+        return core::DeviceId{};
+    }
+    std::array<uint8_t, core::DeviceId::kByteLength> bytes{};
+    for (std::size_t i = 0; i < core::DeviceId::kByteLength; ++i) {
+        bytes[i] = ieee_addr[i];
+    }
+    return core::DeviceId(bytes);
+}
+
 ZigbeeRawAttributeReport map_raw_attribute_report(const hal_zigbee_raw_attribute_report_t& report) noexcept {
     ZigbeeRawAttributeReport mapped{};
     mapped.short_addr = report.short_addr;
@@ -68,7 +96,7 @@ ZigbeeRawAttributeReport map_raw_attribute_report(const hal_zigbee_raw_attribute
     return mapped;
 }
 
-void zigbee_device_joined_cb(void* context, uint16_t short_addr) noexcept {
+void zigbee_device_joined_cb(void* context, uint16_t short_addr, const uint8_t* ieee_addr) noexcept {
     if (context == nullptr) {
         return;
     }
@@ -79,16 +107,42 @@ void zigbee_device_joined_cb(void* context, uint16_t short_addr) noexcept {
     }
 
     ServiceRuntime* runtime = static_cast<ServiceRuntime*>(context);
-    const bool queued = runtime->post_zigbee_join_candidate(short_addr);
+    const core::DeviceId device_id = build_device_id_from_ieee(ieee_addr);
+    const bool queued = runtime->post_zigbee_join_candidate(short_addr, device_id);
     if (!queued) {
         HAL_ADAPTER_LOGW("Drop Zigbee join candidate short_addr=0x%04x", (unsigned)short_addr);
     }
     if (queued) {
-        HAL_ADAPTER_LOGI("Accepted Zigbee join candidate short_addr=0x%04x", (unsigned)short_addr);
+        HAL_ADAPTER_LOGI(
+            "Accepted Zigbee join candidate short_addr=0x%04x identity_resolved=%s",
+            (unsigned)short_addr,
+            device_id.valid() ? "yes" : "no");
     }
 }
 
-void zigbee_device_left_cb(void* context, uint16_t short_addr) noexcept {
+void zigbee_device_found_cb(void* context, uint16_t short_addr, const uint8_t* ieee_addr) noexcept {
+    if (context == nullptr) {
+        return;
+    }
+    if (static_cast<ServiceRuntime*>(context)->post_zigbee_device_found(
+            short_addr, build_device_id_from_ieee(ieee_addr))) {
+        HAL_ADAPTER_LOGI("Saved device is back short_addr=0x%04x", (unsigned)short_addr);
+    }
+}
+
+void zigbee_device_checked_cb(void* context, uint16_t short_addr, bool answered, bool always_listens) noexcept {
+    if (context != nullptr) {
+        static_cast<ServiceRuntime*>(context)->post_zigbee_device_checked(short_addr, answered, always_listens);
+    }
+}
+
+void zigbee_device_unavailable_cb(void* context, uint16_t short_addr) noexcept {
+    if (context != nullptr) {
+        static_cast<ServiceRuntime*>(context)->post_zigbee_device_unavailable(short_addr);
+    }
+}
+
+void zigbee_device_left_cb(void* context, uint16_t short_addr, const uint8_t* ieee_addr) noexcept {
     if (context == nullptr) {
         return;
     }
@@ -99,8 +153,14 @@ void zigbee_device_left_cb(void* context, uint16_t short_addr) noexcept {
     }
 
     ServiceRuntime* runtime = static_cast<ServiceRuntime*>(context);
+    const core::DeviceId device_id = build_device_id_from_ieee(ieee_addr);
+    if (device_id.valid()) {
+        (void)runtime->device_locator_registry().mark_offline(device_id);
+    }
+
     core::CoreEvent event{};
     event.type = core::CoreEventType::kDeviceLeft;
+    event.device_id = device_id;
     event.device_short_addr = short_addr;
     const bool posted = runtime->post_event(event);
     if (!posted) {
@@ -125,6 +185,7 @@ void zigbee_attribute_report_cb(
     ServiceRuntime* runtime = static_cast<ServiceRuntime*>(context);
     core::CoreEvent event{};
     event.type = core::CoreEventType::kAttributeReported;
+    event.device_id = runtime->resolve_device_id_for_short_addr(short_addr);
     event.device_short_addr = short_addr;
     event.cluster_id = cluster_id;
     event.attribute_id = attribute_id;
@@ -154,6 +215,19 @@ void zigbee_command_result_cb(void* context, uint32_t correlation_id, hal_zigbee
             "Drop command result correlation_id=%lu result=%u",
             static_cast<unsigned long>(correlation_id),
             static_cast<unsigned>(result));
+    }
+}
+
+void zigbee_device_endpoint_cb(
+    void* context,
+    uint32_t correlation_id,
+    uint16_t short_addr,
+    uint8_t endpoint,
+    const uint16_t* server_clusters,
+    uint8_t server_cluster_count) noexcept {
+    if (context != nullptr) {
+        static_cast<ServiceRuntime*>(context)->post_zigbee_device_endpoint(
+            correlation_id, short_addr, endpoint, server_clusters, server_cluster_count);
     }
 }
 
@@ -232,7 +306,7 @@ void zigbee_read_attribute_result_cb(
     mapped.endpoint = result->endpoint;
     mapped.cluster_id = result->cluster_id;
     mapped.attribute_id = result->attribute_id;
-    mapped.success = (result->result == HAL_ZIGBEE_RESULT_SUCCESS);
+    mapped.result = map_service_zigbee_result(result->result);
     mapped.value = result->value;
     mapped.value_len = result->value_len;
 
@@ -282,12 +356,7 @@ void wifi_network_down_cb(void* context) noexcept {
         return;
     }
 
-    ServiceRuntime* runtime = static_cast<ServiceRuntime*>(context);
-    core::CoreEvent event{};
-    event.type = core::CoreEventType::kNetworkDown;
-    if (!runtime->post_event(event)) {
-        HAL_ADAPTER_LOGW("Drop kNetworkDown event");
-    }
+    static_cast<ServiceRuntime*>(context)->post_network_down();
 }
 
 void nvs_u32_written_cb(void* context, const char* key, uint32_t value) noexcept {
@@ -310,10 +379,14 @@ bool init_hal_event_adapter(ServiceRuntime& runtime) noexcept {
 
     hal_zigbee_callbacks_t zigbee_callbacks{};
     zigbee_callbacks.on_device_joined = &zigbee_device_joined_cb;
+    zigbee_callbacks.on_device_found = &zigbee_device_found_cb;
+    zigbee_callbacks.on_device_checked = &zigbee_device_checked_cb;
+    zigbee_callbacks.on_device_unavailable = &zigbee_device_unavailable_cb;
     zigbee_callbacks.on_device_left = &zigbee_device_left_cb;
     zigbee_callbacks.on_attribute_report = &zigbee_attribute_report_cb;
     zigbee_callbacks.on_attribute_report_raw = &zigbee_attribute_report_raw_cb;
     zigbee_callbacks.on_command_result = &zigbee_command_result_cb;
+    zigbee_callbacks.on_device_endpoint = &zigbee_device_endpoint_cb;
     zigbee_callbacks.on_interview_result = &zigbee_interview_result_cb;
     zigbee_callbacks.on_bind_result = &zigbee_bind_result_cb;
     zigbee_callbacks.on_configure_reporting_result = &zigbee_configure_reporting_result_cb;

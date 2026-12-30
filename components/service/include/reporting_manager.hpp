@@ -18,7 +18,9 @@ public:
     static constexpr uint8_t kMaxRetryAttempts = 3U;
     static constexpr uint32_t kBaseBackoffMs = 1000U;
     static constexpr uint32_t kMaxBackoffMs = 8000U;
-    static constexpr uint32_t kDefaultMaxSilenceWindowMs = 15000U;
+    // Two missed reports: devices are asked for one an hour at least
+    // (device_setup_coordinator.cpp).
+    static constexpr uint32_t kDefaultMaxSilenceWindowMs = 7500000U;
 
     enum class State : uint8_t {
         kUnknown = 0,
@@ -80,16 +82,26 @@ public:
     uint32_t degraded_count() const noexcept;
     bool resolve_profile_for_device(
         const ConfigManager& config,
-        uint16_t short_addr,
+        const core::DeviceId& device_id,
         uint8_t endpoint,
         uint16_t cluster_id,
         ConfigManager::ReportingProfile* out) const noexcept;
+    // The device agreed to report a reading regularly: from now on its silence
+    // means something. A single value read during setup does not count.
+    void expect_readings(uint16_t short_addr) noexcept;
+    // The device has another address now.
+    void forget(uint16_t short_addr) noexcept;
+    // True when the state changed. When it did not, the event still carries the
+    // present state (and the time), so that the device does not look silent.
     bool normalize_occupancy_report(
         uint16_t short_addr,
         bool occupied_raw,
         uint32_t now_ms,
         const OccupancyPolicy& policy,
         core::CoreEvent* out_domain_event) noexcept;
+    // A change held back by normalize_occupancy_report() whose time has come: a
+    // sensor reports a change once. False when there is none left.
+    bool take_due_occupancy(uint32_t now_ms, const OccupancyPolicy& policy, core::CoreEvent* out_domain_event) noexcept;
 
 private:
     struct Entry {
@@ -102,6 +114,7 @@ private:
         bool retry_pending{false};
         uint32_t last_report_at_ms{0};
         bool stale_pending{false};
+        bool expects_readings{false};
         bool occupancy_valid{false};
         bool occupancy_stable{false};
         bool occupancy_pending_valid{false};
@@ -118,6 +131,9 @@ private:
     static bool is_due(uint32_t now_ms, uint32_t deadline_ms) noexcept;
     static ConfigManager::ReportingDeviceClass classify_device_class(uint16_t cluster_id) noexcept;
     static void clear_retry_state(Entry* entry) noexcept;
+    static void fill_occupancy_event(const Entry& entry, uint32_t now_ms, core::CoreEvent* out) noexcept;
+    static void accept_occupancy(
+        Entry& entry, bool occupied, uint32_t now_ms, const OccupancyPolicy& policy, core::CoreEvent* out) noexcept;
 
     std::array<Entry, core::kMaxDevices> entries_{};
 };

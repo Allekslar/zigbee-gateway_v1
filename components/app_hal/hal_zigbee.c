@@ -12,9 +12,27 @@
 static hal_zigbee_callbacks_t s_callbacks;
 static void* s_context = 0;
 
+// Forward-declared unconditionally (unlike most of this file's internals,
+// these four are called from code paths compiled on both the ESP_PLATFORM
+// and host-mock sides) so both build configurations see a prototype before
+// first use.
+void hal_zigbee_notify_device_joined(uint16_t short_addr);
+void hal_zigbee_notify_device_left(uint16_t short_addr);
+void hal_zigbee_notify_device_joined_with_identity(uint16_t short_addr, const uint8_t* ieee_addr);
+void hal_zigbee_notify_device_left_with_identity(uint16_t short_addr, const uint8_t* ieee_addr);
+void hal_zigbee_notify_device_found(uint16_t short_addr, const uint8_t* ieee_addr);
+void hal_zigbee_notify_device_endpoint(
+    uint32_t correlation_id,
+    uint16_t short_addr,
+    uint8_t endpoint,
+    const uint16_t* server_clusters,
+    uint8_t server_cluster_count);
+
 #ifndef ESP_PLATFORM
+#include "hal_zigbee_test.h"
 static bool s_mock_network_formed = true;
 static bool s_mock_next_formation_status_once_armed = false;
+static unsigned s_mock_init_failures = 0U;
 static hal_zigbee_status_t s_mock_next_formation_status_once = HAL_ZIGBEE_STATUS_OK;
 #endif
 
@@ -23,6 +41,7 @@ static hal_zigbee_status_t s_mock_next_formation_status_once = HAL_ZIGBEE_STATUS
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "hal_memory.h"
 #include "log_tags.h"
 
 #if defined(CONFIG_ZB_ENABLED) && CONFIG_ZB_ENABLED
@@ -67,8 +86,18 @@ static const uint8_t kDefaultOnOffEndpoint = 1U;
 static const TickType_t kDeviceRemoveLockTimeout = pdMS_TO_TICKS(2000);
 static const int64_t kCommandBridgeEntryTtlUs = 60LL * 1000LL * 1000LL;
 
+typedef enum {
+    COMMAND_KIND_ON_OFF = 0,
+    COMMAND_KIND_CONFIGURE_REPORTING,
+    COMMAND_KIND_READ_ATTRIBUTE,
+} command_kind_t;
+
 typedef struct {
     bool in_use;
+    command_kind_t kind;
+    uint8_t endpoint;       // the last three: reads only
+    uint16_t cluster_id;
+    uint16_t attribute_id;
     uint8_t tsn;
     uint8_t command_id;
     uint16_t short_addr;
@@ -97,8 +126,6 @@ typedef struct {
 static recent_departure_entry_t s_recent_departures[kRecentDepartureCapacity];
 static portMUX_TYPE s_recent_departures_lock = portMUX_INITIALIZER_UNLOCKED;
 
-void hal_zigbee_notify_device_joined(uint16_t short_addr);
-void hal_zigbee_notify_device_left(uint16_t short_addr);
 void hal_zigbee_notify_attribute_report(
     uint16_t short_addr,
     uint16_t cluster_id,
@@ -469,10 +496,14 @@ static void prune_expired_command_bridge_entries_locked(int64_t now_us) {
     }
 }
 
-static bool track_command_bridge_entry(
+static bool track_request(
+    command_kind_t kind,
     uint8_t tsn,
     uint8_t command_id,
     uint16_t short_addr,
+    uint8_t endpoint,
+    uint16_t cluster_id,
+    uint16_t attribute_id,
     uint32_t correlation_id) {
     if (correlation_id == 0U) {
         return false;
@@ -511,7 +542,12 @@ static bool track_command_bridge_entry(
         evicted_oldest = true;
     }
 
+    memset(slot, 0, sizeof(*slot));
     slot->in_use = true;
+    slot->kind = kind;
+    slot->endpoint = endpoint;
+    slot->cluster_id = cluster_id;
+    slot->attribute_id = attribute_id;
     slot->tsn = tsn;
     slot->command_id = command_id;
     slot->short_addr = short_addr;
@@ -529,7 +565,17 @@ static bool track_command_bridge_entry(
     return true;
 }
 
-static bool consume_command_bridge_entry(uint8_t tsn, command_bridge_entry_t* out_entry) {
+static bool track_command_bridge_entry(
+    uint8_t tsn,
+    uint8_t command_id,
+    uint16_t short_addr,
+    uint32_t correlation_id) {
+    return track_request(COMMAND_KIND_ON_OFF, tsn, command_id, short_addr, 0U, 0U, 0U, correlation_id);
+}
+
+// kind: NULL for an answer that any request can get.
+static bool consume_command_bridge_entry(
+    uint8_t tsn, const command_kind_t* kind, command_bridge_entry_t* out_entry) {
     if (out_entry == NULL) {
         return false;
     }
@@ -542,7 +588,8 @@ static bool consume_command_bridge_entry(uint8_t tsn, command_bridge_entry_t* ou
     prune_expired_command_bridge_entries_locked(now_us);
 
     for (size_t i = 0; i < kCommandBridgeCapacity; ++i) {
-        if (!s_command_bridge[i].in_use || s_command_bridge[i].tsn != tsn) {
+        if (!s_command_bridge[i].in_use || s_command_bridge[i].tsn != tsn ||
+            (kind != NULL && s_command_bridge[i].kind != *kind)) {
             continue;
         }
 
@@ -575,13 +622,51 @@ static hal_zigbee_result_t map_zcl_status_to_hal_result(esp_zb_zcl_status_t stat
     return HAL_ZIGBEE_RESULT_FAILED;
 }
 
+static void notify_read_result(
+    const command_bridge_entry_t* request,
+    hal_zigbee_result_t result,
+    const uint8_t* value,
+    uint8_t value_len) {
+    const hal_zigbee_read_attr_result_t answer = {
+        .short_addr = request->short_addr,
+        .endpoint = request->endpoint,
+        .cluster_id = request->cluster_id,
+        .attribute_id = request->attribute_id,
+        .result = result,
+        .value = value,
+        .value_len = value_len,
+    };
+    hal_zigbee_notify_read_attribute_result(request->correlation_id, &answer);
+}
+
+// Ends a request for which there is no value: refused, not sent, or confirmed.
+static void finish_request(const command_bridge_entry_t* request, hal_zigbee_result_t result) {
+    switch (request->kind) {
+        case COMMAND_KIND_CONFIGURE_REPORTING:
+            hal_zigbee_notify_configure_reporting_result(request->correlation_id, request->short_addr, result);
+            break;
+        case COMMAND_KIND_READ_ATTRIBUTE:
+            // Even a "success" here brought no value.
+            notify_read_result(
+                request,
+                result == HAL_ZIGBEE_RESULT_TIMEOUT ? HAL_ZIGBEE_RESULT_TIMEOUT : HAL_ZIGBEE_RESULT_FAILED,
+                NULL,
+                0U);
+            break;
+        case COMMAND_KIND_ON_OFF:
+        default:
+            hal_zigbee_notify_command_result(request->correlation_id, result);
+            break;
+    }
+}
+
 static void zigbee_command_send_status_handler(esp_zb_zcl_command_send_status_message_t message) {
     if (message.status == ESP_OK) {
         return;
     }
 
     command_bridge_entry_t bridge_entry = {0};
-    if (!consume_command_bridge_entry(message.tsn, &bridge_entry)) {
+    if (!consume_command_bridge_entry(message.tsn, NULL, &bridge_entry)) {
         ESP_LOGD(
             kTag,
             "send_status without tracked TSN tsn=%u status=%s",
@@ -590,11 +675,14 @@ static void zigbee_command_send_status_handler(esp_zb_zcl_command_send_status_me
         return;
     }
 
-    const hal_zigbee_result_t result = map_send_status_to_hal_result(message.status);
+    // For a question, "failed" is the device's own refusal; this one never got there.
+    const hal_zigbee_result_t result = bridge_entry.kind == COMMAND_KIND_ON_OFF
+                                           ? map_send_status_to_hal_result(message.status)
+                                           : HAL_ZIGBEE_RESULT_TIMEOUT;
     if (was_recently_departed(bridge_entry.short_addr)) {
         ESP_LOGI(
             kTag,
-            "Ignoring late On/Off send failure for departed short_addr=0x%04x tsn=%u correlation_id=%lu status=%s",
+            "Ignoring late send failure for departed short_addr=0x%04x tsn=%u correlation_id=%lu status=%s",
             (unsigned)bridge_entry.short_addr,
             (unsigned)message.tsn,
             (unsigned long)bridge_entry.correlation_id,
@@ -602,22 +690,122 @@ static void zigbee_command_send_status_handler(esp_zb_zcl_command_send_status_me
     } else {
         ESP_LOGW(
             kTag,
-            "On/Off send failed short_addr=0x%04x tsn=%u correlation_id=%lu status=%s",
+            "Send failed short_addr=0x%04x tsn=%u correlation_id=%lu status=%s",
             (unsigned)bridge_entry.short_addr,
             (unsigned)message.tsn,
             (unsigned long)bridge_entry.correlation_id,
             esp_err_to_name(message.status));
     }
-    hal_zigbee_notify_command_result(bridge_entry.correlation_id, result);
+    finish_request(&bridge_entry, result);
+}
+
+// A battery device sleeps through the search after a gateway restart, but its
+// own report gives it away.
+static void introduce_reporting_device(uint16_t short_addr) {
+    bool known = false;
+    portENTER_CRITICAL(&s_known_device_identities_lock);
+    for (size_t i = 0; i < kKnownDeviceIdentityCapacity && !known; ++i) {
+        known = s_known_device_identities[i].in_use && s_known_device_identities[i].short_addr == short_addr;
+    }
+    portEXIT_CRITICAL(&s_known_device_identities_lock);
+    esp_zb_ieee_addr_t ieee_addr = {0};
+    if (known || esp_zb_ieee_address_by_short(short_addr, ieee_addr) != ESP_OK || !is_valid_ieee_addr(ieee_addr)) {
+        return;
+    }
+    upsert_known_device_identity(ieee_addr, short_addr);
+    hal_zigbee_notify_device_found(short_addr, ieee_addr);
+}
+
+static void handle_attribute_report(const esp_zb_zcl_report_attr_message_t* message) {
+    if (message->status != ESP_ZB_ZCL_STATUS_SUCCESS || message->src_address.addr_type != ESP_ZB_ZCL_ADDR_TYPE_SHORT ||
+        !is_valid_short_addr(message->src_address.u.short_addr) || message->attribute.data.value == NULL ||
+        message->attribute.data.size == 0U || message->attribute.data.size > UINT8_MAX) {
+        return;
+    }
+    const uint16_t short_addr = message->src_address.u.short_addr;
+    ESP_LOGI(
+        kTag,
+        "Report short_addr=0x%04x ep=%u cluster=0x%04x attr=0x%04x type=0x%02x size=%u",
+        (unsigned)short_addr,
+        (unsigned)message->src_endpoint,
+        (unsigned)message->cluster,
+        (unsigned)message->attribute.id,
+        (unsigned)message->attribute.data.type,
+        (unsigned)message->attribute.data.size);
+    introduce_reporting_device(short_addr);
+    const hal_zigbee_raw_attribute_report_t report = {
+        .short_addr = short_addr,
+        .endpoint = message->src_endpoint,
+        .cluster_id = message->cluster,
+        .attribute_id = message->attribute.id,
+        .zcl_data_type = (uint8_t)message->attribute.data.type,
+        .payload = (const uint8_t*)message->attribute.data.value,
+        .payload_len = (uint8_t)message->attribute.data.size,
+    };
+    hal_zigbee_notify_attribute_report_raw(&report);
+}
+
+static void handle_read_response(const esp_zb_zcl_cmd_read_attr_resp_message_t* message) {
+    const command_kind_t kind = COMMAND_KIND_READ_ATTRIBUTE;
+    command_bridge_entry_t request = {0};
+    if (!consume_command_bridge_entry(message->info.header.tsn, &kind, &request)) {
+        return;
+    }
+    const esp_zb_zcl_read_attr_resp_variable_t* variable = message->variables;
+    while (variable != NULL && variable->attribute.id != request.attribute_id) {
+        variable = variable->next;
+    }
+    if (message->info.status != ESP_ZB_ZCL_STATUS_SUCCESS || variable == NULL ||
+        variable->status != ESP_ZB_ZCL_STATUS_SUCCESS || variable->attribute.data.value == NULL ||
+        variable->attribute.data.size > UINT8_MAX) {
+        finish_request(&request, HAL_ZIGBEE_RESULT_FAILED);
+        return;
+    }
+    notify_read_result(
+        &request,
+        HAL_ZIGBEE_RESULT_SUCCESS,
+        (const uint8_t*)variable->attribute.data.value,
+        (uint8_t)variable->attribute.data.size);
+}
+
+static void handle_configure_reporting_response(const esp_zb_zcl_cmd_config_report_resp_message_t* message) {
+    const command_kind_t kind = COMMAND_KIND_CONFIGURE_REPORTING;
+    command_bridge_entry_t request = {0};
+    if (!consume_command_bridge_entry(message->info.header.tsn, &kind, &request)) {
+        return;
+    }
+    esp_zb_zcl_status_t status = message->info.status;
+    for (const esp_zb_zcl_config_report_resp_variable_t* variable = message->variables;
+         status == ESP_ZB_ZCL_STATUS_SUCCESS && variable != NULL;
+         variable = variable->next) {
+        status = variable->status;
+    }
+    ESP_LOGI(
+        kTag,
+        "Configure reporting answer short_addr=0x%04x status=0x%02x",
+        (unsigned)request.short_addr,
+        (unsigned)status);
+    finish_request(&request, map_zcl_status_to_hal_result(status));
 }
 
 static esp_err_t zigbee_core_action_handler(esp_zb_core_action_callback_id_t callback_id, const void* message) {
-    if (callback_id != ESP_ZB_CORE_CMD_DEFAULT_RESP_CB_ID) {
-        return ESP_OK;
-    }
-
     if (message == NULL) {
         return ESP_ERR_INVALID_ARG;
+    }
+    switch (callback_id) {
+        case ESP_ZB_CORE_REPORT_ATTR_CB_ID:
+            handle_attribute_report((const esp_zb_zcl_report_attr_message_t*)message);
+            return ESP_OK;
+        case ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID:
+            handle_read_response((const esp_zb_zcl_cmd_read_attr_resp_message_t*)message);
+            return ESP_OK;
+        case ESP_ZB_CORE_CMD_REPORT_CONFIG_RESP_CB_ID:
+            handle_configure_reporting_response((const esp_zb_zcl_cmd_config_report_resp_message_t*)message);
+            return ESP_OK;
+        case ESP_ZB_CORE_CMD_DEFAULT_RESP_CB_ID:
+            break;
+        default:
+            return ESP_OK;
     }
 
     const esp_zb_zcl_cmd_default_resp_message_t* default_resp =
@@ -625,7 +813,7 @@ static esp_err_t zigbee_core_action_handler(esp_zb_core_action_callback_id_t cal
     const uint8_t tsn = default_resp->info.header.tsn;
 
     command_bridge_entry_t bridge_entry = {0};
-    if (!consume_command_bridge_entry(tsn, &bridge_entry)) {
+    if (!consume_command_bridge_entry(tsn, NULL, &bridge_entry)) {
         ESP_LOGD(
             kTag,
             "default_resp without tracked TSN tsn=%u cmd=0x%02x status=0x%02x",
@@ -638,12 +826,13 @@ static esp_err_t zigbee_core_action_handler(esp_zb_core_action_callback_id_t cal
     const hal_zigbee_result_t result = map_zcl_status_to_hal_result(default_resp->status_code);
     ESP_LOGI(
         kTag,
-        "On/Off result short_addr=0x%04x tsn=%u correlation_id=%lu zcl_status=0x%02x",
+        "%s result short_addr=0x%04x tsn=%u correlation_id=%lu zcl_status=0x%02x",
+        bridge_entry.kind == COMMAND_KIND_ON_OFF ? "On/Off" : "Request",
         (unsigned)bridge_entry.short_addr,
         (unsigned)tsn,
         (unsigned long)bridge_entry.correlation_id,
         (unsigned)default_resp->status_code);
-    hal_zigbee_notify_command_result(bridge_entry.correlation_id, result);
+    finish_request(&bridge_entry, result);
     return ESP_OK;
 }
 
@@ -742,7 +931,7 @@ static void schedule_implicit_permit_join_close(void) {
 #endif
 }
 
-static void notify_join_with_source(uint16_t short_addr, const char* source_tag) {
+static void notify_join_with_source(uint16_t short_addr, const uint8_t* ieee_addr, const char* source_tag) {
     if (!is_valid_short_addr(short_addr)) {
         ESP_LOGW(kTag, "Ignore join from %s with invalid short_addr=0x%04x", source_tag, (unsigned)short_addr);
         return;
@@ -750,10 +939,10 @@ static void notify_join_with_source(uint16_t short_addr, const char* source_tag)
 
     clear_recent_departure(short_addr);
     ESP_LOGI(kTag, "Join candidate from %s short_addr=0x%04x", source_tag, (unsigned)short_addr);
-    hal_zigbee_notify_device_joined(short_addr);
+    hal_zigbee_notify_device_joined_with_identity(short_addr, ieee_addr);
 }
 
-static void notify_left_with_source(uint16_t short_addr, const char* source_tag) {
+static void notify_left_with_source(uint16_t short_addr, const uint8_t* ieee_addr, const char* source_tag) {
     if (!is_valid_short_addr(short_addr)) {
         ESP_LOGW(kTag, "Ignore leave from %s with invalid short_addr=0x%04x", source_tag, (unsigned)short_addr);
         return;
@@ -761,7 +950,7 @@ static void notify_left_with_source(uint16_t short_addr, const char* source_tag)
 
     note_recent_departure(short_addr);
     ESP_LOGI(kTag, "Leave candidate from %s short_addr=0x%04x", source_tag, (unsigned)short_addr);
-    hal_zigbee_notify_device_left(short_addr);
+    hal_zigbee_notify_device_left_with_identity(short_addr, ieee_addr);
 }
 
 static void notify_join_with_identity(
@@ -773,7 +962,7 @@ static void notify_join_with_identity(
     }
 
     if (!is_valid_ieee_addr(ieee_addr)) {
-        notify_join_with_source(short_addr, source_tag);
+        notify_join_with_source(short_addr, NULL, source_tag);
         return;
     }
 
@@ -794,11 +983,11 @@ static void notify_join_with_identity(
             ieee_addr[7],
             (unsigned)known.short_addr,
             (unsigned)short_addr);
-        notify_left_with_source(known.short_addr, "SHORT_ADDR_REMAP");
+        notify_left_with_source(known.short_addr, ieee_addr, "SHORT_ADDR_REMAP");
     }
 
     upsert_known_device_identity(ieee_addr, short_addr);
-    notify_join_with_source(short_addr, source_tag);
+    notify_join_with_source(short_addr, ieee_addr, source_tag);
 }
 
 static void notify_left_with_identity(
@@ -810,7 +999,7 @@ static void notify_left_with_identity(
     }
 
     remove_known_device_identity(ieee_addr, short_addr);
-    notify_left_with_source(short_addr, source_tag);
+    notify_left_with_source(short_addr, ieee_addr, source_tag);
 }
 
 static uint16_t resolve_short_from_ieee(esp_zb_ieee_addr_t ieee_addr) {
@@ -883,6 +1072,26 @@ static int register_gateway_endpoint_if_needed(void) {
     if (esp_zb_cluster_list_add_on_off_cluster(cluster_list, on_off_cluster, ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE) !=
         ESP_OK) {
         ESP_LOGE(kTag, "esp_zb_cluster_list_add_on_off_cluster failed");
+        return -1;
+    }
+
+    // The stack drops reports and answers of clusters the endpoint does not have.
+    if (esp_zb_cluster_list_add_basic_cluster(
+            cluster_list, esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_BASIC), ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE) !=
+            ESP_OK ||
+        esp_zb_cluster_list_add_power_config_cluster(
+            cluster_list,
+            esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG),
+            ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE) != ESP_OK ||
+        esp_zb_cluster_list_add_temperature_meas_cluster(
+            cluster_list,
+            esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT),
+            ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE) != ESP_OK ||
+        esp_zb_cluster_list_add_occupancy_sensing_cluster(
+            cluster_list,
+            esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING),
+            ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE) != ESP_OK) {
+        ESP_LOGE(kTag, "Adding the client clusters failed");
         return -1;
     }
 
@@ -1018,14 +1227,34 @@ hal_zigbee_status_t hal_zigbee_init(void) {
         s_coex_enabled = false;
         set_join_window_state(false, 0U);
 
-        const BaseType_t task_ok = xTaskCreate(
+        // xTaskCreateStatic() + hal_alloc_internal_sram(), not plain
+        // xTaskCreate(): real HIL testing found this task's stack landing
+        // in LP-RAM (a ~15KB region shared with whatever else the Zigbee
+        // stack itself pulls from that same capability-matched pool),
+        // which then starved the stack's own "I/O buffer" allocation and
+        // hit a hard `abort()` in zb_memconfig.c. Same fix, same
+        // precedent as service_runtime.cpp's own real-hardware finding --
+        // see hal_memory.h's header comment. `static`: the buffer/TCB
+        // must outlive the task, and this is the one real call site.
+        static StaticTask_t s_stack_task_tcb;
+        static StackType_t* s_stack_task_stack = NULL;
+        if (s_stack_task_stack == NULL) {
+            s_stack_task_stack = (StackType_t*)hal_alloc_internal_sram(8192);
+            if (s_stack_task_stack == NULL) {
+                ESP_LOGE(kTag, "Failed to allocate Zigbee stack task stack (internal SRAM)");
+                return HAL_ZIGBEE_STATUS_ERR;
+            }
+        }
+
+        s_stack_task_handle = xTaskCreateStatic(
             zigbee_stack_task,
             "zigbee_main",
-            8192,
+            8192 / sizeof(StackType_t),
             NULL,
             5,
-            &s_stack_task_handle);
-        if (task_ok != pdPASS) {
+            s_stack_task_stack,
+            &s_stack_task_tcb);
+        if (s_stack_task_handle == NULL) {
             ESP_LOGE(kTag, "Failed to create Zigbee stack task");
             return HAL_ZIGBEE_STATUS_ERR;
         }
@@ -1034,6 +1263,11 @@ hal_zigbee_status_t hal_zigbee_init(void) {
     ESP_LOGE(kTag, "Real Zigbee target adapter is not linked (hal_zigbee_init)");
     return HAL_ZIGBEE_STATUS_NOT_LINKED;
 #endif
+#else
+    if (s_mock_init_failures > 0U) {
+        --s_mock_init_failures;
+        return HAL_ZIGBEE_STATUS_ERR;
+    }
 #endif
     return HAL_ZIGBEE_STATUS_OK;
 }
@@ -1102,6 +1336,29 @@ hal_zigbee_status_t hal_zigbee_register_callbacks(const hal_zigbee_callbacks_t* 
     return HAL_ZIGBEE_STATUS_OK;
 }
 
+#ifndef ESP_PLATFORM
+static hal_zigbee_test_request_t s_mock_request;
+static unsigned s_mock_request_count = 0U;
+static bool s_mock_tuya_dp_fails = false;
+
+void hal_zigbee_simulate_tuya_dp_failure(bool fail) {
+    s_mock_tuya_dp_fails = fail;
+}
+
+static hal_zigbee_status_t record_mock_request(hal_zigbee_test_request_t request) {
+    s_mock_request = request;
+    ++s_mock_request_count;
+    return HAL_ZIGBEE_STATUS_OK;
+}
+
+unsigned hal_zigbee_test_last_request(hal_zigbee_test_request_t* request_out) {
+    if (request_out != NULL) {
+        *request_out = s_mock_request;
+    }
+    return s_mock_request_count;
+}
+#endif
+
 hal_zigbee_status_t hal_zigbee_send_on_off(uint32_t correlation_id, uint16_t short_addr, bool on) {
 #ifdef ESP_PLATFORM
 #if HAL_ZIGBEE_HAS_ESP_ZB_SDK
@@ -1165,7 +1422,8 @@ hal_zigbee_status_t hal_zigbee_send_on_off(uint32_t correlation_id, uint16_t sho
     (void)correlation_id;
     (void)short_addr;
     (void)on;
-    return HAL_ZIGBEE_STATUS_OK;
+    return record_mock_request((hal_zigbee_test_request_t){
+        .kind = HAL_ZIGBEE_TEST_REQUEST_ON_OFF, .correlation_id = correlation_id, .short_addr = short_addr});
 #endif
 }
 
@@ -1211,16 +1469,160 @@ hal_zigbee_status_t hal_zigbee_send_tuya_dp(
 #else
     // TEMP MOCK PATH (!ESP_PLATFORM):
     // Host-only behavior for tests; enqueue succeeds, completion is still async.
-    (void)correlation_id;
-    (void)short_addr;
     (void)endpoint;
     (void)dp_id;
     (void)dp_type;
     (void)dp_value;
     (void)dp_value_len;
-    return HAL_ZIGBEE_STATUS_OK;
+    if (s_mock_tuya_dp_fails) {
+        return HAL_ZIGBEE_STATUS_ERR;
+    }
+    return record_mock_request((hal_zigbee_test_request_t){
+        .kind = HAL_ZIGBEE_TEST_REQUEST_TUYA_DP, .correlation_id = correlation_id, .short_addr = short_addr});
 #endif
 }
+
+#if defined(ESP_PLATFORM) && HAL_ZIGBEE_HAS_ESP_ZB_SDK
+// One interview and one bind at a time; an answer to an older request does not
+// carry the current correlation id and is ignored. Zigbee lock or task only.
+enum { kInterviewMaxEndpoints = 8 };
+static struct {
+    uint32_t correlation_id;  // 0: none
+    uint16_t short_addr;
+    uint8_t endpoints[kInterviewMaxEndpoints];
+    uint8_t count;
+    uint8_t index;
+    uint8_t described;
+    bool timed_out;
+} s_interview;
+static struct {
+    uint32_t correlation_id;
+    uint16_t short_addr;
+} s_bind;
+
+static void* correlation_to_ctx(uint32_t correlation_id) {
+    return (void*)(uintptr_t)correlation_id;
+}
+
+static bool is_current(uint32_t correlation_id, uintptr_t user_ctx) {
+    return correlation_id != 0U && correlation_id == (uint32_t)user_ctx;
+}
+
+static hal_zigbee_result_t map_zdp_status(esp_zb_zdp_status_t status) {
+    if (status == ESP_ZB_ZDP_STATUS_SUCCESS) {
+        return HAL_ZIGBEE_RESULT_SUCCESS;
+    }
+    return status == ESP_ZB_ZDP_STATUS_TIMEOUT ? HAL_ZIGBEE_RESULT_TIMEOUT : HAL_ZIGBEE_RESULT_FAILED;
+}
+
+static void finish_interview(hal_zigbee_result_t result) {
+    const uint32_t correlation_id = s_interview.correlation_id;
+    s_interview.correlation_id = 0U;
+    hal_zigbee_notify_interview_result(correlation_id, s_interview.short_addr, result);
+}
+
+static void interview_next_endpoint(void);
+
+static void interview_simple_desc_cb(
+    // The library sets the parameter types.
+    // cppcheck-suppress constParameterCallback
+    esp_zb_zdp_status_t zdo_status, esp_zb_af_simple_desc_1_1_t* descriptor, void* user_ctx) {
+    if (!is_current(s_interview.correlation_id, (uintptr_t)user_ctx)) {
+        return;
+    }
+    if (zdo_status != ESP_ZB_ZDP_STATUS_SUCCESS || descriptor == NULL) {
+        ESP_LOGW(kTag, "Simple descriptor failed short_addr=0x%04x status=0x%02x",
+                 (unsigned)s_interview.short_addr, (unsigned)zdo_status);
+        // The other endpoints are still of use.
+        s_interview.timed_out = s_interview.timed_out || zdo_status == ESP_ZB_ZDP_STATUS_TIMEOUT;
+    } else {
+        ++s_interview.described;
+        hal_zigbee_notify_device_endpoint(
+            s_interview.correlation_id,
+            s_interview.short_addr,
+            descriptor->endpoint,
+            descriptor->app_cluster_list,
+            descriptor->app_input_cluster_count);
+    }
+    ++s_interview.index;
+    interview_next_endpoint();
+}
+
+static void interview_next_endpoint(void) {
+    if (s_interview.index >= s_interview.count) {
+        finish_interview(
+            s_interview.timed_out        ? HAL_ZIGBEE_RESULT_TIMEOUT
+            : s_interview.described > 0U ? HAL_ZIGBEE_RESULT_SUCCESS
+                                         : HAL_ZIGBEE_RESULT_FAILED);
+        return;
+    }
+    esp_zb_zdo_simple_desc_req_param_t request = {
+        .addr_of_interest = s_interview.short_addr,
+        .endpoint = s_interview.endpoints[s_interview.index],
+    };
+    esp_zb_zdo_simple_desc_req(&request, interview_simple_desc_cb, correlation_to_ctx(s_interview.correlation_id));
+}
+
+static void interview_active_ep_cb(
+    // The library sets the parameter types.
+    // cppcheck-suppress constParameterCallback
+    esp_zb_zdp_status_t zdo_status, uint8_t ep_count, uint8_t* ep_id_list, void* user_ctx) {
+    if (!is_current(s_interview.correlation_id, (uintptr_t)user_ctx)) {
+        return;
+    }
+    if (zdo_status != ESP_ZB_ZDP_STATUS_SUCCESS || ep_id_list == NULL) {
+        ESP_LOGW(kTag, "Endpoint list failed short_addr=0x%04x status=0x%02x",
+                 (unsigned)s_interview.short_addr, (unsigned)zdo_status);
+        finish_interview(
+            zdo_status == ESP_ZB_ZDP_STATUS_SUCCESS ? HAL_ZIGBEE_RESULT_FAILED : map_zdp_status(zdo_status));
+        return;
+    }
+    s_interview.count = 0U;
+    s_interview.index = 0U;
+    s_interview.described = 0U;
+    s_interview.timed_out = false;
+    for (uint8_t i = 0; i < ep_count && s_interview.count < kInterviewMaxEndpoints; ++i) {
+        if (ep_id_list[i] >= 1U && ep_id_list[i] <= 240U) {  // 242 is Green Power
+            s_interview.endpoints[s_interview.count++] = ep_id_list[i];
+        }
+    }
+    interview_next_endpoint();
+}
+
+static void bind_result_cb(esp_zb_zdp_status_t zdo_status, void* user_ctx) {
+    if (!is_current(s_bind.correlation_id, (uintptr_t)user_ctx)) {
+        return;
+    }
+    const uint32_t correlation_id = s_bind.correlation_id;
+    s_bind.correlation_id = 0U;
+    ESP_LOGI(kTag, "Bind answer short_addr=0x%04x status=0x%02x", (unsigned)s_bind.short_addr, (unsigned)zdo_status);
+    hal_zigbee_notify_bind_result(
+        correlation_id, s_bind.short_addr, map_zdp_status(zdo_status));
+}
+
+// The attributes the gateway asks reports for.
+static bool reported_attribute_type(uint16_t cluster_id, uint16_t attribute_id, esp_zb_zcl_attr_type_t* type) {
+    if (cluster_id == ESP_ZB_ZCL_CLUSTER_ID_ON_OFF && attribute_id == 0x0000U) {
+        *type = ESP_ZB_ZCL_ATTR_TYPE_BOOL;
+    } else if (cluster_id == ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT && attribute_id == 0x0000U) {
+        *type = ESP_ZB_ZCL_ATTR_TYPE_S16;
+    } else if (cluster_id == ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING && attribute_id == 0x0000U) {
+        *type = ESP_ZB_ZCL_ATTR_TYPE_8BITMAP;
+    } else if (cluster_id == ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG && (attribute_id == 0x0020U || attribute_id == 0x0021U)) {
+        *type = ESP_ZB_ZCL_ATTR_TYPE_U8;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static hal_zigbee_status_t lock_started_stack(void) {
+    if (!s_stack_started || !esp_zb_is_started()) {
+        return HAL_ZIGBEE_STATUS_NOT_STARTED;
+    }
+    return esp_zb_lock_acquire(pdMS_TO_TICKS(200)) ? HAL_ZIGBEE_STATUS_OK : HAL_ZIGBEE_STATUS_ERR;
+}
+#endif
 
 hal_zigbee_status_t hal_zigbee_request_interview(uint32_t correlation_id, uint16_t short_addr) {
     if (correlation_id == 0U || short_addr == 0xFFFFU || short_addr == 0x0000U) {
@@ -1229,24 +1631,23 @@ hal_zigbee_status_t hal_zigbee_request_interview(uint32_t correlation_id, uint16
 
 #ifdef ESP_PLATFORM
 #if HAL_ZIGBEE_HAS_ESP_ZB_SDK
-    if (!s_stack_started || !esp_zb_is_started()) {
-        return HAL_ZIGBEE_STATUS_NOT_STARTED;
+    const hal_zigbee_status_t ready = lock_started_stack();
+    if (ready != HAL_ZIGBEE_STATUS_OK) {
+        return ready;
     }
-    ESP_LOGI(
-        kTag,
-        "Interview requested short_addr=0x%04x correlation_id=%lu",
-        (unsigned)short_addr,
-        (unsigned long)correlation_id);
+    s_interview.correlation_id = correlation_id;
+    s_interview.short_addr = short_addr;
+    esp_zb_zdo_active_ep_req_param_t request = {.addr_of_interest = short_addr};
+    esp_zb_zdo_active_ep_req(&request, interview_active_ep_cb, correlation_to_ctx(correlation_id));
+    esp_zb_lock_release();
+    ESP_LOGI(kTag, "Interview requested short_addr=0x%04x", (unsigned)short_addr);
     return HAL_ZIGBEE_STATUS_OK;
 #else
-    (void)correlation_id;
-    (void)short_addr;
     return HAL_ZIGBEE_STATUS_NOT_LINKED;
 #endif
 #else
-    (void)correlation_id;
-    (void)short_addr;
-    return HAL_ZIGBEE_STATUS_OK;
+    return record_mock_request((hal_zigbee_test_request_t){
+        .kind = HAL_ZIGBEE_TEST_REQUEST_INTERVIEW, .correlation_id = correlation_id, .short_addr = short_addr});
 #endif
 }
 
@@ -1263,33 +1664,45 @@ hal_zigbee_status_t hal_zigbee_request_bind(
 
 #ifdef ESP_PLATFORM
 #if HAL_ZIGBEE_HAS_ESP_ZB_SDK
-    if (!s_stack_started || !esp_zb_is_started()) {
-        return HAL_ZIGBEE_STATUS_NOT_STARTED;
+    const hal_zigbee_status_t ready = lock_started_stack();
+    if (ready != HAL_ZIGBEE_STATUS_OK) {
+        return ready;
     }
+    esp_zb_zdo_bind_req_param_t request = {
+        .src_endp = src_endpoint,
+        .cluster_id = cluster_id,
+        .dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED,
+        .dst_endp = dst_endpoint,
+        .req_dst_addr = short_addr,
+    };
+    esp_zb_get_long_address(request.dst_address_u.addr_long);
+    const bool resolved = esp_zb_ieee_address_by_short(short_addr, request.src_address) == ESP_OK &&
+                          is_valid_ieee_addr(request.src_address);
+    if (resolved) {
+        s_bind.correlation_id = correlation_id;
+        s_bind.short_addr = short_addr;
+        esp_zb_zdo_device_bind_req(&request, bind_result_cb, correlation_to_ctx(correlation_id));
+    }
+    esp_zb_lock_release();
     ESP_LOGI(
         kTag,
-        "Bind requested short_addr=0x%04x src_ep=%u cluster=0x%04x dst_ep=%u correlation_id=%lu",
+        "Bind requested short_addr=0x%04x ep=%u cluster=0x%04x resolved=%d",
         (unsigned)short_addr,
         (unsigned)src_endpoint,
         (unsigned)cluster_id,
-        (unsigned)dst_endpoint,
-        (unsigned long)correlation_id);
-    return HAL_ZIGBEE_STATUS_OK;
+        resolved ? 1 : 0);
+    return resolved ? HAL_ZIGBEE_STATUS_OK : HAL_ZIGBEE_STATUS_ERR;
 #else
-    (void)correlation_id;
-    (void)short_addr;
-    (void)src_endpoint;
     (void)cluster_id;
-    (void)dst_endpoint;
     return HAL_ZIGBEE_STATUS_NOT_LINKED;
 #endif
 #else
-    (void)correlation_id;
-    (void)short_addr;
-    (void)src_endpoint;
-    (void)cluster_id;
-    (void)dst_endpoint;
-    return HAL_ZIGBEE_STATUS_OK;
+    return record_mock_request((hal_zigbee_test_request_t){
+        .kind = HAL_ZIGBEE_TEST_REQUEST_BIND,
+        .correlation_id = correlation_id,
+        .short_addr = short_addr,
+        .endpoint = src_endpoint,
+        .cluster_id = cluster_id});
 #endif
 }
 
@@ -1309,42 +1722,67 @@ hal_zigbee_status_t hal_zigbee_request_configure_reporting(
 
 #ifdef ESP_PLATFORM
 #if HAL_ZIGBEE_HAS_ESP_ZB_SDK
-    if (!s_stack_started || !esp_zb_is_started()) {
-        return HAL_ZIGBEE_STATUS_NOT_STARTED;
+    esp_zb_zcl_attr_type_t type = ESP_ZB_ZCL_ATTR_TYPE_NULL;
+    if (!reported_attribute_type(cluster_id, attribute_id, &type)) {
+        return HAL_ZIGBEE_STATUS_INVALID_ARG;
     }
+    const hal_zigbee_status_t ready = lock_started_stack();
+    if (ready != HAL_ZIGBEE_STATUS_OK) {
+        return ready;
+    }
+    uint32_t change = reportable_change;  // little endian: also right for 1 and 2 bytes
+    esp_zb_zcl_config_report_record_t record = {
+        .direction = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
+        .attributeID = attribute_id,
+        .attrType = (uint8_t)type,
+        .min_interval = min_interval_seconds,
+        .max_interval = max_interval_seconds,
+        .reportable_change = &change,
+    };
+    esp_zb_zcl_config_report_cmd_t request = {
+        .zcl_basic_cmd =
+            {
+                .dst_addr_u.addr_short = short_addr,
+                .dst_endpoint = endpoint,
+                .src_endpoint = kGatewayEndpoint,
+            },
+        .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+        .clusterID = cluster_id,
+        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
+        .record_number = 1U,
+        .record_field = &record,
+    };
+    const uint8_t tsn = esp_zb_zcl_config_report_cmd_req(&request);
+    const bool tracked = track_request(
+        COMMAND_KIND_CONFIGURE_REPORTING, tsn, 0U, short_addr, endpoint, cluster_id, attribute_id, correlation_id);
+    esp_zb_lock_release();
     ESP_LOGI(
         kTag,
-        "Configure reporting requested short_addr=0x%04x ep=%u cluster=0x%04x attr=0x%04x min=%u max=%u change=%lu corr=%lu",
+        "Configure reporting requested short_addr=0x%04x ep=%u cluster=0x%04x attr=0x%04x min=%u max=%u",
         (unsigned)short_addr,
         (unsigned)endpoint,
         (unsigned)cluster_id,
         (unsigned)attribute_id,
         (unsigned)min_interval_seconds,
-        (unsigned)max_interval_seconds,
-        (unsigned long)reportable_change,
-        (unsigned long)correlation_id);
-    return HAL_ZIGBEE_STATUS_OK;
+        (unsigned)max_interval_seconds);
+    return tracked ? HAL_ZIGBEE_STATUS_OK : HAL_ZIGBEE_STATUS_ERR;
 #else
-    (void)correlation_id;
-    (void)short_addr;
-    (void)endpoint;
     (void)cluster_id;
     (void)attribute_id;
-    (void)min_interval_seconds;
-    (void)max_interval_seconds;
     (void)reportable_change;
     return HAL_ZIGBEE_STATUS_NOT_LINKED;
 #endif
 #else
-    (void)correlation_id;
-    (void)short_addr;
-    (void)endpoint;
-    (void)cluster_id;
-    (void)attribute_id;
-    (void)min_interval_seconds;
-    (void)max_interval_seconds;
-    (void)reportable_change;
-    return HAL_ZIGBEE_STATUS_OK;
+    return record_mock_request((hal_zigbee_test_request_t){
+        .kind = HAL_ZIGBEE_TEST_REQUEST_CONFIGURE_REPORTING,
+        .correlation_id = correlation_id,
+        .short_addr = short_addr,
+        .endpoint = endpoint,
+        .cluster_id = cluster_id,
+        .attribute_id = attribute_id,
+        .min_interval_seconds = min_interval_seconds,
+        .max_interval_seconds = max_interval_seconds,
+        .reportable_change = reportable_change});
 #endif
 }
 
@@ -1360,33 +1798,49 @@ hal_zigbee_status_t hal_zigbee_request_read_attribute(
 
 #ifdef ESP_PLATFORM
 #if HAL_ZIGBEE_HAS_ESP_ZB_SDK
-    if (!s_stack_started || !esp_zb_is_started()) {
-        return HAL_ZIGBEE_STATUS_NOT_STARTED;
+    const hal_zigbee_status_t ready = lock_started_stack();
+    if (ready != HAL_ZIGBEE_STATUS_OK) {
+        return ready;
     }
+    uint16_t attributes[] = {attribute_id};
+    esp_zb_zcl_read_attr_cmd_t request = {
+        .zcl_basic_cmd =
+            {
+                .dst_addr_u.addr_short = short_addr,
+                .dst_endpoint = endpoint,
+                .src_endpoint = kGatewayEndpoint,
+            },
+        .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+        .clusterID = cluster_id,
+        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
+        .attr_number = 1U,
+        .attr_field = attributes,
+    };
+    const uint8_t tsn = esp_zb_zcl_read_attr_cmd_req(&request);
+    const bool tracked = track_request(
+        COMMAND_KIND_READ_ATTRIBUTE, tsn, 0U, short_addr, endpoint, cluster_id, attribute_id, correlation_id);
+    esp_zb_lock_release();
     ESP_LOGI(
         kTag,
-        "Read attribute requested short_addr=0x%04x ep=%u cluster=0x%04x attr=0x%04x correlation_id=%lu",
+        "Read attribute requested short_addr=0x%04x ep=%u cluster=0x%04x attr=0x%04x",
         (unsigned)short_addr,
         (unsigned)endpoint,
         (unsigned)cluster_id,
-        (unsigned)attribute_id,
-        (unsigned long)correlation_id);
-    return HAL_ZIGBEE_STATUS_OK;
+        (unsigned)attribute_id);
+    return tracked ? HAL_ZIGBEE_STATUS_OK : HAL_ZIGBEE_STATUS_ERR;
 #else
-    (void)correlation_id;
-    (void)short_addr;
-    (void)endpoint;
     (void)cluster_id;
     (void)attribute_id;
     return HAL_ZIGBEE_STATUS_NOT_LINKED;
 #endif
 #else
-    (void)correlation_id;
-    (void)short_addr;
-    (void)endpoint;
-    (void)cluster_id;
-    (void)attribute_id;
-    return HAL_ZIGBEE_STATUS_OK;
+    return record_mock_request((hal_zigbee_test_request_t){
+        .kind = HAL_ZIGBEE_TEST_REQUEST_READ_ATTRIBUTE,
+        .correlation_id = correlation_id,
+        .short_addr = short_addr,
+        .endpoint = endpoint,
+        .cluster_id = cluster_id,
+        .attribute_id = attribute_id});
 #endif
 }
 
@@ -1611,6 +2065,169 @@ hal_zigbee_status_t hal_zigbee_get_join_window_status(bool* open, uint16_t* seco
 #else
     *open = false;
     *seconds_left = 0U;
+    return HAL_ZIGBEE_STATUS_OK;
+#endif
+}
+
+void hal_zigbee_notify_device_found(uint16_t short_addr, const uint8_t* ieee_addr) {
+    if (s_callbacks.on_device_found != 0) {
+        s_callbacks.on_device_found(s_context, short_addr, ieee_addr);
+    }
+}
+
+#if defined(ESP_PLATFORM) && HAL_ZIGBEE_HAS_ESP_ZB_SDK
+static void find_device_response_cb(
+    esp_zb_zdp_status_t zdo_status, esp_zb_zdo_ieee_addr_rsp_t* resp, void* user_ctx) {
+    (void)user_ctx;
+    if (zdo_status != ESP_ZB_ZDP_STATUS_SUCCESS || resp == NULL || !is_valid_short_addr(resp->nwk_addr) ||
+        !is_valid_ieee_addr(resp->ieee_addr)) {
+        ESP_LOGI(kTag, "A saved device did not answer, status=0x%02x", (unsigned)zdo_status);
+        return;
+    }
+    ESP_LOGI(kTag, "A saved device answered, short_addr=0x%04x", (unsigned)resp->nwk_addr);
+    upsert_known_device_identity(resp->ieee_addr, resp->nwk_addr);
+    hal_zigbee_notify_device_found(resp->nwk_addr, resp->ieee_addr);
+}
+#endif
+
+#ifndef ESP_PLATFORM
+static unsigned s_mock_find_requests = 0U;
+static uint16_t s_mock_find_short_addr = 0U;
+static uint8_t s_mock_find_ieee_addr[HAL_ZIGBEE_IEEE_ADDR_LEN];
+
+unsigned hal_zigbee_test_find_requests(uint16_t* last_short_addr_out, uint8_t* ieee_addr_out) {
+    if (last_short_addr_out != NULL) {
+        *last_short_addr_out = s_mock_find_short_addr;
+    }
+    if (ieee_addr_out != NULL) {
+        memcpy(ieee_addr_out, s_mock_find_ieee_addr, sizeof(s_mock_find_ieee_addr));
+    }
+    return s_mock_find_requests;
+}
+
+void hal_zigbee_simulate_device_found(uint16_t short_addr, const uint8_t* ieee_addr) {
+    hal_zigbee_notify_device_found(short_addr, ieee_addr);
+}
+#endif
+
+hal_zigbee_status_t hal_zigbee_find_device(const uint8_t* ieee_addr, uint16_t last_short_addr) {
+    if (ieee_addr == NULL) {
+        return HAL_ZIGBEE_STATUS_INVALID_ARG;
+    }
+#ifdef ESP_PLATFORM
+#if HAL_ZIGBEE_HAS_ESP_ZB_SDK
+    if (!s_stack_started || !esp_zb_is_started()) {
+        return HAL_ZIGBEE_STATUS_NOT_STARTED;
+    }
+    if (!esp_zb_lock_acquire(pdMS_TO_TICKS(200))) {
+        return HAL_ZIGBEE_STATUS_ERR;
+    }
+    esp_zb_ieee_addr_t ieee = {0};
+    memcpy(ieee, ieee_addr, sizeof(ieee));
+    uint16_t short_addr = resolve_short_from_ieee(ieee);
+    if (!is_valid_short_addr(short_addr)) {
+        short_addr = last_short_addr;
+    }
+    const bool valid = is_valid_short_addr(short_addr);
+    if (valid) {
+        esp_zb_zdo_ieee_addr_req_param_t request = {
+            .dst_nwk_addr = short_addr,
+            .addr_of_interest = short_addr,
+            .request_type = 0U,
+            .start_index = 0U,
+        };
+        esp_zb_zdo_ieee_addr_req(&request, find_device_response_cb, NULL);
+    }
+    esp_zb_lock_release();
+    if (!valid) {
+        return HAL_ZIGBEE_STATUS_INVALID_ARG;
+    }
+    ESP_LOGI(kTag, "Looking for a saved device, short_addr=0x%04x", (unsigned)short_addr);
+    return HAL_ZIGBEE_STATUS_OK;
+#else
+    (void)last_short_addr;
+    return HAL_ZIGBEE_STATUS_NOT_LINKED;
+#endif
+#else
+    ++s_mock_find_requests;
+    s_mock_find_short_addr = last_short_addr;
+    memcpy(s_mock_find_ieee_addr, ieee_addr, sizeof(s_mock_find_ieee_addr));
+    return HAL_ZIGBEE_STATUS_OK;
+#endif
+}
+
+void hal_zigbee_notify_device_checked(uint16_t short_addr, bool answered, bool always_listens) {
+    if (s_callbacks.on_device_checked != 0) {
+        s_callbacks.on_device_checked(s_context, short_addr, answered, always_listens);
+    }
+}
+
+void hal_zigbee_notify_device_unavailable(uint16_t short_addr) {
+    if (s_callbacks.on_device_unavailable != 0) {
+        s_callbacks.on_device_unavailable(s_context, short_addr);
+    }
+}
+
+#if defined(ESP_PLATFORM) && HAL_ZIGBEE_HAS_ESP_ZB_SDK
+static void check_device_response_cb(
+    // The SDK gives the signature.
+    // cppcheck-suppress constParameterCallback
+    esp_zb_zdp_status_t zdo_status, uint16_t addr, esp_zb_af_node_desc_t* node_desc, void* user_ctx) {
+    (void)addr;  // not valid without an answer
+    static const uint8_t kReceiverOnWhenIdle = 0x08U;  // MAC capability flag
+    const uint16_t short_addr = (uint16_t)(uintptr_t)user_ctx;
+    const bool answered = zdo_status == ESP_ZB_ZDP_STATUS_SUCCESS && node_desc != NULL;
+    const bool always_listens = answered && (node_desc->mac_capability_flags & kReceiverOnWhenIdle) != 0U;
+    if (!answered) {
+        ESP_LOGI(
+            kTag, "No answer to a check short_addr=0x%04x status=0x%02x", (unsigned)short_addr, (unsigned)zdo_status);
+    }
+    hal_zigbee_notify_device_checked(short_addr, answered, always_listens);
+}
+#endif
+
+#ifndef ESP_PLATFORM
+static unsigned s_mock_check_requests = 0U;
+static uint16_t s_mock_check_short_addr = 0U;
+static bool s_mock_check_fails = false;
+
+unsigned hal_zigbee_test_check_requests(uint16_t* last_short_addr_out) {
+    if (last_short_addr_out != NULL) {
+        *last_short_addr_out = s_mock_check_short_addr;
+    }
+    return s_mock_check_requests;
+}
+
+void hal_zigbee_simulate_check_failure(bool fail) {
+    s_mock_check_fails = fail;
+}
+#endif
+
+hal_zigbee_status_t hal_zigbee_check_device(uint16_t short_addr) {
+    if (short_addr == 0x0000U || short_addr >= 0xFFF8U) {
+        return HAL_ZIGBEE_STATUS_INVALID_ARG;
+    }
+#ifdef ESP_PLATFORM
+#if HAL_ZIGBEE_HAS_ESP_ZB_SDK
+    if (!s_stack_started || !esp_zb_is_started()) {
+        return HAL_ZIGBEE_STATUS_NOT_STARTED;
+    }
+    if (!esp_zb_lock_acquire(pdMS_TO_TICKS(200))) {
+        return HAL_ZIGBEE_STATUS_ERR;
+    }
+    esp_zb_zdo_node_desc_req_param_t request = {.dst_nwk_addr = short_addr};
+    esp_zb_zdo_node_desc_req(&request, check_device_response_cb, (void*)(uintptr_t)short_addr);
+    esp_zb_lock_release();
+    return HAL_ZIGBEE_STATUS_OK;
+#else
+    return HAL_ZIGBEE_STATUS_NOT_LINKED;
+#endif
+#else
+    if (s_mock_check_fails) {
+        return HAL_ZIGBEE_STATUS_ERR;
+    }
+    ++s_mock_check_requests;
+    s_mock_check_short_addr = short_addr;
     return HAL_ZIGBEE_STATUS_OK;
 #endif
 }
@@ -1865,9 +2482,9 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t* signal_s) {
                             "Device unavailable short_addr=0x%04x",
                             (unsigned)params->short_addr);
                         log_ieee_addr("Device unavailable ieee=", params->long_addr);
+                        // Not a leave, and it may pass: the service checks the device.
+                        hal_zigbee_notify_device_unavailable(params->short_addr);
                     }
-                    // Keep device in snapshot. "Unavailable" can be transient and
-                    // should not be treated as a definitive leave/removal.
                 }
             }
             return;
@@ -1897,14 +2514,22 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t* signal_s) {
 #endif
 
 void hal_zigbee_notify_device_joined(uint16_t short_addr) {
-    if (s_callbacks.on_device_joined != 0) {
-        s_callbacks.on_device_joined(s_context, short_addr);
-    }
+    hal_zigbee_notify_device_joined_with_identity(short_addr, NULL);
 }
 
 void hal_zigbee_notify_device_left(uint16_t short_addr) {
+    hal_zigbee_notify_device_left_with_identity(short_addr, NULL);
+}
+
+void hal_zigbee_notify_device_joined_with_identity(uint16_t short_addr, const uint8_t* ieee_addr) {
+    if (s_callbacks.on_device_joined != 0) {
+        s_callbacks.on_device_joined(s_context, short_addr, ieee_addr);
+    }
+}
+
+void hal_zigbee_notify_device_left_with_identity(uint16_t short_addr, const uint8_t* ieee_addr) {
     if (s_callbacks.on_device_left != 0) {
-        s_callbacks.on_device_left(s_context, short_addr);
+        s_callbacks.on_device_left(s_context, short_addr, ieee_addr);
     }
 }
 
@@ -1928,6 +2553,18 @@ void hal_zigbee_notify_attribute_report(
 void hal_zigbee_notify_command_result(uint32_t correlation_id, hal_zigbee_result_t result) {
     if (s_callbacks.on_command_result != 0) {
         s_callbacks.on_command_result(s_context, correlation_id, result);
+    }
+}
+
+void hal_zigbee_notify_device_endpoint(
+    uint32_t correlation_id,
+    uint16_t short_addr,
+    uint8_t endpoint,
+    const uint16_t* server_clusters,
+    uint8_t server_cluster_count) {
+    if (s_callbacks.on_device_endpoint != 0) {
+        s_callbacks.on_device_endpoint(
+            s_context, correlation_id, short_addr, endpoint, server_clusters, server_cluster_count);
     }
 }
 
@@ -1994,6 +2631,26 @@ void hal_zigbee_simulate_device_joined(uint16_t short_addr) {
     hal_zigbee_notify_device_joined(short_addr);
 #else
     (void)short_addr;
+#endif
+}
+
+void hal_zigbee_simulate_device_joined_with_identity(uint16_t short_addr, const uint8_t* ieee_addr) {
+#ifndef ESP_PLATFORM
+    // TEMP MOCK PATH (!ESP_PLATFORM): explicit simulation helper for host tests.
+    hal_zigbee_notify_device_joined_with_identity(short_addr, ieee_addr);
+#else
+    (void)short_addr;
+    (void)ieee_addr;
+#endif
+}
+
+void hal_zigbee_simulate_device_left_with_identity(uint16_t short_addr, const uint8_t* ieee_addr) {
+#ifndef ESP_PLATFORM
+    // TEMP MOCK PATH (!ESP_PLATFORM): explicit simulation helper for host tests.
+    hal_zigbee_notify_device_left_with_identity(short_addr, ieee_addr);
+#else
+    (void)short_addr;
+    (void)ieee_addr;
 #endif
 }
 
@@ -2074,6 +2731,14 @@ void hal_zigbee_simulate_network_formed(bool formed) {
     s_mock_network_formed = formed;
 #else
     (void)formed;
+#endif
+}
+
+void hal_zigbee_simulate_init_failures(unsigned count) {
+#ifndef ESP_PLATFORM
+    s_mock_init_failures = count;
+#else
+    (void)count;
 #endif
 }
 

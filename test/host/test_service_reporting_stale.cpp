@@ -46,6 +46,7 @@ int main() {
     assert(runtime.post_event(telemetry));
 
     assert(runtime.process_pending() == 3);
+    runtime.note_periodic_readings(0x7711);
     // NOTE: runtime.state() returns a CoreState snapshot by value. Do not pass it
     // inline into find_device() — the returned pointer would alias a temporary
     // that is destroyed at the end of the full expression (stack-use-after-scope).
@@ -56,15 +57,15 @@ int main() {
     assert(device->reporting_state == core::CoreReportingState::kReportingActive);
     assert(!device->stale);
 
-    // Silence window is 15000ms, first stale point is at 16000ms.
-    assert(runtime.tick(15999U) == 0);
+    constexpr uint32_t kStaleAtMs = 1000U + service::ReportingManager::kDefaultMaxSilenceWindowMs;
+    assert(runtime.tick(kStaleAtMs - 1U) == 0);
     assert(runtime.process_pending() == 0);
     state = runtime.state();
     device = find_device(state, 0x7711);
     assert(device != nullptr);
     assert(!device->stale);
 
-    assert(runtime.tick(16000U) == 1);
+    assert(runtime.tick(kStaleAtMs) == 1);
     assert(runtime.process_pending() == 1);
     state = runtime.state();
     device = find_device(state, 0x7711);
@@ -75,7 +76,7 @@ int main() {
     core::CoreEvent recovered_telemetry{};
     recovered_telemetry.type = core::CoreEventType::kDeviceTelemetryUpdated;
     recovered_telemetry.device_short_addr = 0x7711;
-    recovered_telemetry.value_u32 = 17000U;
+    recovered_telemetry.value_u32 = kStaleAtMs + 1000U;
     assert(runtime.post_event(recovered_telemetry));
     assert(runtime.process_pending() == 1);
     state = runtime.state();

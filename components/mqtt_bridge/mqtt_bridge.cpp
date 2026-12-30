@@ -9,12 +9,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <inttypes.h>
 
 #ifdef ESP_PLATFORM
 #include "hal_mqtt.h"
 #include "sdkconfig.h"
 #endif
 #include "application_command_mapper.hpp"
+#include "gateway_id.hpp"
 #include "log_tags.h"
 #include "mqtt_discovery.hpp"
 #include "service_runtime_api.hpp"
@@ -30,19 +32,39 @@ namespace {
 
 #ifdef ESP_PLATFORM
 constexpr const char* kTag = LOG_TAG_MQTT_BRIDGE;
+// These symbols only exist when the transport is enabled in Kconfig, but
+// this translation unit is compiled either way -- referencing them
+// unguarded made CONFIG_ZGW_MQTT_TRANSPORT_ENABLED=n fail to build, i.e.
+// the documented off switch did not work. Fallbacks keep the file
+// compiling; nothing calls this when the capability is unavailable
+// (app_main gates on RuntimeCapabilities::mqtt_available).
+#if !defined(CONFIG_ZGW_MQTT_TRANSPORT_ENABLED)
+#define ZGW_MQTT_BROKER_URI ""
+#define ZGW_MQTT_CLIENT_ID ""
+#define ZGW_MQTT_KEEPALIVE_SEC 1
+#define ZGW_MQTT_NETWORK_TIMEOUT_MS 1
+#define ZGW_MQTT_RECONNECT_TIMEOUT_MS 1
+#else
+#define ZGW_MQTT_BROKER_URI CONFIG_ZGW_MQTT_BROKER_URI
+#define ZGW_MQTT_CLIENT_ID CONFIG_ZGW_MQTT_CLIENT_ID
+#define ZGW_MQTT_KEEPALIVE_SEC CONFIG_ZGW_MQTT_KEEPALIVE_SEC
+#define ZGW_MQTT_NETWORK_TIMEOUT_MS CONFIG_ZGW_MQTT_NETWORK_TIMEOUT_MS
+#define ZGW_MQTT_RECONNECT_TIMEOUT_MS CONFIG_ZGW_MQTT_RECONNECT_TIMEOUT_MS
+#endif
+
 hal_mqtt_config_t build_transport_config() noexcept {
     hal_mqtt_config_t config{};
-    config.broker_uri = CONFIG_ZGW_MQTT_BROKER_URI;
-    config.client_id = CONFIG_ZGW_MQTT_CLIENT_ID;
+    config.broker_uri = ZGW_MQTT_BROKER_URI;
+    config.client_id = ZGW_MQTT_CLIENT_ID;
 #if defined(CONFIG_ZGW_MQTT_USERNAME)
     config.username = CONFIG_ZGW_MQTT_USERNAME;
 #endif
 #if defined(CONFIG_ZGW_MQTT_PASSWORD)
     config.password = CONFIG_ZGW_MQTT_PASSWORD;
 #endif
-    config.keepalive_sec = CONFIG_ZGW_MQTT_KEEPALIVE_SEC;
-    config.network_timeout_ms = CONFIG_ZGW_MQTT_NETWORK_TIMEOUT_MS;
-    config.reconnect_timeout_ms = CONFIG_ZGW_MQTT_RECONNECT_TIMEOUT_MS;
+    config.keepalive_sec = ZGW_MQTT_KEEPALIVE_SEC;
+    config.network_timeout_ms = ZGW_MQTT_NETWORK_TIMEOUT_MS;
+    config.reconnect_timeout_ms = ZGW_MQTT_RECONNECT_TIMEOUT_MS;
     config.auto_reconnect = true;
     return config;
 }
@@ -52,7 +74,6 @@ constexpr uint32_t kMqttBridgeTaskStackSize = 6144U;
 constexpr UBaseType_t kMqttBridgeTaskPriority = 4U;
 constexpr TickType_t kMqttBridgeTaskPeriodTicks = pdMS_TO_TICKS(1000);
 #endif
-constexpr std::size_t kDrainBatchCapacity = 8U;
 constexpr int kMqttQosAtLeastOnce = 1;
 
 using MqttConnectionError = service::NetworkApiSnapshot::MqttConnectionError;
@@ -63,27 +84,51 @@ uint32_t monotonic_now_ms() noexcept {
     return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
 }
 
-const service::MqttBridgeDeviceSnapshot* find_cached_device_by_short(
-    const service::MqttBridgeDeviceSnapshot* devices,
-    const uint16_t count,
-    const uint16_t short_addr) noexcept {
-    if (devices == nullptr) {
-        return nullptr;
-    }
-    for (uint16_t i = 0; i < count; ++i) {
-        if (devices[i].short_addr == short_addr) {
-            return &devices[i];
-        }
-    }
-    return nullptr;
-}
-
 }  // namespace
 
+bool MqttBridge::ensure_publication_queue() noexcept {
+    if (pending_publications_ != nullptr) {
+        return true;
+    }
+
+    void* const buffer = calloc(kMaxMqttPublicationsPerSync, sizeof(MqttPublishedMessage));
+    if (buffer == nullptr) {
+        return false;
+    }
+
+    pending_publications_ = static_cast<MqttPublishedMessage*>(buffer);
+    pending_publication_capacity_ = kMaxMqttPublicationsPerSync;
+    pending_publication_count_ = 0U;
+    return true;
+}
+
+void MqttBridge::release_publication_queue() noexcept {
+    ++queue_generation_;
+    for (uint16_t i = 0; i < pending_offline_count_; ++i) {
+        pending_offline_[i].queued = false;
+    }
+    if (pending_publications_ == nullptr) {
+        return;
+    }
+
+    free(pending_publications_);
+    pending_publications_ = nullptr;
+    pending_publication_capacity_ = 0U;
+    pending_publication_count_ = 0U;
+}
+
 bool MqttBridge::start() noexcept {
+    // Neither the publication queue nor publishing itself is enabled here on
+    // the device: start() succeeds before any broker has answered, so both are
+    // tied to handle_transport_connected()/handle_transport_disconnected().
     reset_sync_cache();
+    {
+        service::RuntimeLockGuard guard(state_lock_);
+        breaker_.reset();
+    }
 #ifdef ESP_PLATFORM
-    transport_enabled_.store(start_transport(), std::memory_order_release);
+    transport_enabled_.store(false, std::memory_order_release);
+    (void)start_transport();
 #else
     transport_enabled_.store(true, std::memory_order_release);
     set_runtime_status(true, true, MqttConnectionError::kNone);
@@ -104,10 +149,17 @@ void MqttBridge::stop() noexcept {
     set_runtime_status(runtime_status_cache_.enabled, false, runtime_status_cache_.last_connect_error);
     publish_runtime_status();
 #ifdef ESP_PLATFORM
-    for (uint8_t i = 0; i < 20U && task_handle_ != nullptr; ++i) {
+    // Longer than one worker period, or the worker could still be running.
+    for (uint8_t i = 0; i < 150U && task_handle_ != nullptr; ++i) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    // Without this a later start() would find the client already connected and
+    // never see the connect event that enables publishing.
+    (void)hal_mqtt_release_resources();
 #endif
+    // Last: the worker and the MQTT event task are the other users.
+    service::RuntimeLockGuard guard(state_lock_);
+    release_publication_queue();
 }
 
 bool MqttBridge::started() const noexcept {
@@ -116,6 +168,7 @@ bool MqttBridge::started() const noexcept {
 
 void MqttBridge::attach_runtime(service::ServiceRuntimeApi* runtime) noexcept {
     runtime_ = runtime;
+    ensure_gateway_id_hex();
     publish_runtime_status();
 #ifdef ESP_PLATFORM
     (void)ensure_task_started();
@@ -127,6 +180,21 @@ bool MqttBridge::handle_command_message(const char* topic, const char* payload, 
         return false;
     }
 
+    constexpr const char* kV1DevicesPrefix = "zigbee-gateway/v1/devices/";
+    if (std::strncmp(topic, kV1DevicesPrefix, std::strlen(kV1DevicesPrefix)) == 0) {
+        if (service::mqtt_topic_has_suffix(topic, "/config/set")) {
+            return handle_config_command_v1(topic, payload, correlation_id);
+        }
+        if (service::mqtt_topic_has_suffix(topic, "/power/set")) {
+            return handle_power_command_v1(topic, payload, correlation_id);
+        }
+        return false;
+    }
+
+    // Legacy short-address command topics: kept reachable only for host
+    // tests and any explicit dev-profile use. subscribe_command_topics()
+    // no longer subscribes to these wildcards in production (plan S4 MQTT
+    // #13), so a real broker never delivers a legacy-shaped topic here.
     if (service::mqtt_topic_has_suffix(topic, "/config")) {
         return handle_config_command(topic, payload, correlation_id);
     }
@@ -137,18 +205,96 @@ bool MqttBridge::handle_command_message(const char* topic, const char* payload, 
     return false;
 }
 
+bool MqttBridge::handle_config_command_v1(
+    const char* topic, const char* payload, uint32_t correlation_id) noexcept {
+    if (runtime_ == nullptr || correlation_id == service::kNoCorrelationId) {
+        return false;
+    }
+
+    char device_id_hex[kV1DeviceIdHexLength + 1U]{};
+    service::ReportingProfileWriteRequest request{};
+    if (service::parse_mqtt_v1_reporting_profile_request(
+            topic, payload, device_id_hex, sizeof(device_id_hex), &request) !=
+        service::ApplicationCommandParseStatus::kOk) {
+        return false;
+    }
+
+    uint16_t short_addr = 0U;
+    if (runtime_->resolve_short_addr_for_device_id_hex(device_id_hex, &short_addr) !=
+        service::ServiceRuntimeApi::DeviceIdResolveStatus::kResolved) {
+        return false;
+    }
+
+    // Deliberately `auto`, not a spelled-out Core-namespaced type: MQTT
+    // bridge adapters must not name Core symbols directly (INV-M026) --
+    // mirrors handle_config_command()'s exact pattern.
+    const auto device_id = runtime_->resolve_device_id_for_short_addr(short_addr);
+    if (!device_id.valid()) {
+        return false;
+    }
+    request.profile.key.device_id = device_id;
+
+    return runtime_->post_reporting_profile_write(request.profile);
+}
+
+bool MqttBridge::handle_power_command_v1(const char* topic, const char* payload, uint32_t correlation_id) noexcept {
+    if (runtime_ == nullptr || correlation_id == service::kNoCorrelationId) {
+        return false;
+    }
+
+    char device_id_hex[kV1DeviceIdHexLength + 1U]{};
+    bool desired_power_on = false;
+    if (service::parse_mqtt_v1_device_power_request(
+            topic, payload, device_id_hex, sizeof(device_id_hex), &desired_power_on) !=
+        service::ApplicationCommandParseStatus::kOk) {
+        return false;
+    }
+
+    uint16_t short_addr = 0U;
+    if (runtime_->resolve_short_addr_for_device_id_hex(device_id_hex, &short_addr) !=
+        service::ServiceRuntimeApi::DeviceIdResolveStatus::kResolved) {
+        return false;
+    }
+
+    service::DevicePowerCommandRequest request{};
+    request.correlation_id = correlation_id;
+    request.short_addr = short_addr;
+    request.desired_power_on = desired_power_on;
+    request.issued_at_ms = monotonic_now_ms();
+    if (runtime_->post_device_power_request(request) != service::CommandSubmitStatus::kAccepted) {
+        return false;
+    }
+
+    {
+        service::RuntimeLockGuard guard(state_lock_);
+        set_power_override(short_addr, desired_power_on);
+        sync_device_state(short_addr, desired_power_on);
+    }
+    return true;
+}
+
 bool MqttBridge::handle_config_command(const char* topic, const char* payload, uint32_t correlation_id) noexcept {
     if (runtime_ == nullptr || correlation_id == service::kNoCorrelationId) {
         return false;
     }
 
-    service::ConfigManager::ReportingProfile profile{};
-    if (service::parse_mqtt_reporting_profile_request(topic, payload, &profile) !=
+    service::ReportingProfileWriteRequest request{};
+    if (service::parse_mqtt_reporting_profile_request(topic, payload, &request) !=
         service::ApplicationCommandParseStatus::kOk) {
         return false;
     }
 
-    return runtime_->post_reporting_profile_write(profile);
+    // Deliberately `auto`, not a spelled-out Core-namespaced type: MQTT
+    // bridge adapters must not name Core symbols directly (INV-M026) -- the
+    // DeviceId type stays opaque to this layer, which only needs .valid()
+    // and to store it back into the service-owned ReportingProfileKey.
+    const auto device_id = runtime_->resolve_device_id_for_short_addr(request.short_addr);
+    if (!device_id.valid()) {
+        return false;
+    }
+    request.profile.key.device_id = device_id;
+
+    return runtime_->post_reporting_profile_write(request.profile);
 }
 
 bool MqttBridge::handle_power_command(const char* topic, const char* payload, uint32_t correlation_id) noexcept {
@@ -185,39 +331,47 @@ std::size_t MqttBridge::sync_runtime_snapshot() noexcept {
         return 0U;
     }
 
-    service::RuntimeLockGuard guard(state_lock_);
-    apply_power_overrides(&runtime_snapshot_cache_);
-
-    (void)publish_homeassistant_discovery(
-        runtime_snapshot_cache_,
-        discovery_republish_requested_);
-    return sync_snapshot(runtime_snapshot_cache_);
+    std::size_t staged = 0U;
+    {
+        service::RuntimeLockGuard guard(state_lock_);
+        // Checked again under the lock: a disconnect frees the queue, and
+        // syncing now would allocate it again.
+        if (!transport_enabled_.load(std::memory_order_acquire)) {
+            return 0U;
+        }
+        apply_power_overrides(&runtime_snapshot_cache_);
+        staged = sync_snapshot(runtime_snapshot_cache_);
+    }
+    publish_homeassistant_discovery();
+    return staged;
 }
 
+// Never publish with state_lock_ held: publishing takes esp-mqtt's own lock, and
+// esp-mqtt holds that lock while calling our callbacks, which take state_lock_.
+// A failed publish even runs the disconnect callback on the publishing task.
 std::size_t MqttBridge::publish_pending_publications() noexcept {
-    if (!transport_enabled_.load(std::memory_order_acquire)) {
-        service::RuntimeLockGuard guard(state_lock_);
-        pending_publication_count_ = 0U;
-        return 0U;
-    }
-
-    MqttPublishedMessage batch[kDrainBatchCapacity]{};
     std::size_t published = 0U;
+    MqttPublishedMessage message{};
 
-    while (true) {
-        std::size_t drained = 0U;
+    while (transport_enabled_.load(std::memory_order_acquire)) {
+        uint32_t generation = 0U;
         {
             service::RuntimeLockGuard guard(state_lock_);
-            drained = drain_publications(batch, kDrainBatchCapacity);
-        }
-        if (drained == 0U) {
-            break;
-        }
-
-        for (std::size_t i = 0; i < drained; ++i) {
-            if (publish_message(batch[i])) {
-                ++published;
+            if (pending_publications_ == nullptr || pending_publication_count_ == 0U) {
+                break;
             }
+            message = pending_publications_[0];
+            generation = queue_generation_;
+        }
+        if (!publish_message(message)) {
+            break;  // Stays queued; the next worker pass retries.
+        }
+        ++published;
+
+        service::RuntimeLockGuard guard(state_lock_);
+        if (generation == queue_generation_) {
+            MqttPublishedMessage discarded{};
+            (void)drain_publications(&discarded, 1U);
         }
     }
 
@@ -226,7 +380,9 @@ std::size_t MqttBridge::publish_pending_publications() noexcept {
 }
 
 void MqttBridge::sync_device_state(const uint16_t short_addr, const bool on) noexcept {
-    if (!cache_initialized_) {
+    // While disconnected the cache must keep differing from the snapshot (and the
+    // queue must not be allocated); the reconnect publishes the current state.
+    if (!cache_initialized_ || !transport_enabled_.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -240,25 +396,59 @@ void MqttBridge::sync_device_state(const uint16_t short_addr, const bool on) noe
         }
 
         device.power_on = on;
-        MqttPublishedMessage publication{};
-        if (!topic_device_state(device.short_addr, publication.topic, sizeof(publication.topic))) {
+        // v1-only: this optimistic post-command update targets the
+        // DeviceId-keyed v1 state topic exclusively (plan S4 MQTT #13/#15
+        // -- legacy topics are never written with live content after
+        // cutover, only tombstoned once). A device without a resolved
+        // identity yet cannot be published under a v1 topic; it is simply
+        // skipped here, matching the pre-existing silent-skip convention
+        // for any other publication-build failure in this function.
+        if (device.device_id_hex[0] == '\0') {
             return;
         }
-        const int written = std::snprintf(
-            publication.payload,
-            sizeof(publication.payload),
-            "{\"power_on\":%s}",
-            device.power_on ? "true" : "false");
-        if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(publication.payload)) {
+        ensure_gateway_id_hex();
+        if (!gateway_id_hex_ready_) {
+            return;
+        }
+
+        MqttPublishedMessage publication{};
+        if (!topic_v1_device_state(device.device_id_hex.data(), publication.topic, sizeof(publication.topic))) {
+            return;
+        }
+        std::size_t payload_len = 0U;
+        if (!serialize_v1_state_payload(
+                gateway_id_hex_,
+                device.device_id_hex.data(),
+                runtime_snapshot_cache_.revision,
+                device.power_on,
+                monotonic_now_ms(),
+                publication.payload,
+                sizeof(publication.payload),
+                &payload_len) ||
+            payload_len == 0U) {
             return;
         }
         publication.retain = true;
-        if (pending_publication_count_ >= kMaxMqttPublicationsPerSync) {
+        if (!ensure_publication_queue() || pending_publication_count_ >= pending_publication_capacity_) {
+            cached_needs_publish_[i] = true;
             return;
         }
         pending_publications_[pending_publication_count_++] = publication;
         return;
     }
+}
+
+void MqttBridge::ensure_gateway_id_hex() noexcept {
+    if (gateway_id_hex_ready_ || runtime_ == nullptr) {
+        return;
+    }
+
+    const common::GatewayId gateway_id = runtime_->gateway_id();
+    if (!gateway_id.valid() || !gateway_id.format(gateway_id_hex_, sizeof(gateway_id_hex_))) {
+        return;
+    }
+    gateway_id_hex_[kV1GatewayIdHexLength] = '\0';
+    gateway_id_hex_ready_ = true;
 }
 
 void MqttBridge::publish_runtime_status() noexcept {
@@ -279,14 +469,25 @@ void MqttBridge::set_runtime_status(
 
 void MqttBridge::handle_transport_connected() noexcept {
     service::RuntimeLockGuard guard(state_lock_);
+    breaker_.on_connected(monotonic_now_ms());
+    (void)ensure_publication_queue();
+    // Anything staged around the outage may never have reached the broker.
+    for (bool& needs_publish : cached_needs_publish_) {
+        needs_publish = true;
+    }
     set_runtime_status(true, true, MqttConnectionError::kNone);
-    discovery_republish_requested_ = true;
+    transport_enabled_.store(true, std::memory_order_release);
     publish_runtime_status();
 }
 
 void MqttBridge::handle_transport_disconnected() noexcept {
     service::RuntimeLockGuard guard(state_lock_);
+    transport_enabled_.store(false, std::memory_order_release);
     command_topics_subscribed_.store(false, std::memory_order_release);
+    // ~21KB of internal SRAM that concurrent TLS sessions need; useless
+    // without a transport to drain it.
+    release_publication_queue();
+    breaker_.on_disconnected(monotonic_now_ms());
     set_runtime_status(true, false, runtime_status_cache_.last_connect_error);
     publish_runtime_status();
 }
@@ -296,6 +497,54 @@ void MqttBridge::handle_transport_error(const MqttConnectionError error) noexcep
     set_runtime_status(true, false, error);
     publish_runtime_status();
 }
+
+#ifdef ESP_PLATFORM
+void MqttBridge::service_transport_lifecycle() noexcept {
+    if (hal_mqtt_is_paused()) {
+        was_paused_ = true;  // OTA owns the memory.
+        return;
+    }
+    bool release = false;
+    bool resume = false;
+    {
+        service::RuntimeLockGuard guard(state_lock_);
+        const uint32_t now_ms = monotonic_now_ms();
+        if (was_paused_) {
+            was_paused_ = false;
+            breaker_.reset();
+            resume = true;
+        } else {
+            breaker_.check_stalled(now_ms);
+            release = breaker_.release_pending();
+            resume = breaker_.resume_due(now_ms);
+            if (resume) {
+                breaker_.on_resume_attempt();
+            }
+        }
+    }
+
+    if (release) {
+        const hal_mqtt_status_t status = hal_mqtt_release_resources();
+        if (status != HAL_MQTT_STATUS_OK) {
+            ESP_LOGW(kTag, "MQTT transport release failed status=%d, will retry", static_cast<int>(status));
+            return;
+        }
+        ESP_LOGW(kTag, "MQTT broker unavailable; transport released until the next retry");
+        service::RuntimeLockGuard guard(state_lock_);
+        breaker_.on_released(monotonic_now_ms());
+        transport_enabled_.store(false, std::memory_order_release);
+        release_publication_queue();
+        set_runtime_status(true, false, runtime_status_cache_.last_connect_error);
+        publish_runtime_status();
+        return;
+    }
+
+    if (resume) {
+        ESP_LOGI(kTag, "Re-creating MQTT transport");
+        (void)start_transport();
+    }
+}
+#endif
 
 void MqttBridge::handle_transport_subscribe_failure() noexcept {
     service::RuntimeLockGuard guard(state_lock_);
@@ -307,9 +556,10 @@ void MqttBridge::reset_sync_cache() noexcept {
     service::RuntimeLockGuard guard(state_lock_);
     cached_device_count_ = 0;
     cache_initialized_ = false;
+    legacy_sweep_incomplete_ = false;
+    pending_offline_count_ = 0;
     pending_publication_count_ = 0;
     command_topics_subscribed_.store(false, std::memory_order_release);
-    discovery_republish_requested_ = true;
     for (auto& entry : power_overrides_) {
         entry = PendingPowerOverride{};
     }
@@ -370,63 +620,65 @@ void MqttBridge::apply_power_overrides(service::MqttBridgeSnapshot* snapshot) no
 }
 
 bool MqttBridge::publish_message(const MqttPublishedMessage& message) noexcept {
+    // esp-mqtt accepts QoS 1 messages while disconnected and stores them.
+    if (!transport_enabled_.load(std::memory_order_acquire)) {
+        return false;
+    }
 #ifdef ESP_PLATFORM
     return hal_mqtt_publish(message.topic, message.payload, message.retain, kMqttQosAtLeastOnce) == HAL_MQTT_STATUS_OK;
 #else
     (void)message;
-    return true;
+    host_publish_count_ += host_publish_ok_ ? 1U : 0U;
+    return host_publish_ok_;
 #endif
 }
 
-bool MqttBridge::publish_homeassistant_discovery(
-    const service::MqttBridgeSnapshot& snapshot,
-    const bool force_republish) noexcept {
-    if (!transport_enabled_.load(std::memory_order_acquire)) {
-        return false;
-    }
-
-    bool published_any = false;
-    for (std::size_t i = 0; i < snapshot.device_count && i < snapshot.devices.size(); ++i) {
-        const service::MqttBridgeDeviceSnapshot& current = snapshot.devices[i];
-        if (current.short_addr == service::kUnknownShortAddr || !current.online) {
-            continue;
-        }
-
-        const service::MqttBridgeDeviceSnapshot* previous = nullptr;
-        if (cache_initialized_) {
-            previous = find_cached_device_by_short(cached_devices_, cached_device_count_, current.short_addr);
-        }
-
-        const bool should_publish = force_republish || previous == nullptr ||
-                                    (previous != nullptr && discovery_schema_changed(*previous, current));
-        if (!should_publish) {
-            continue;
-        }
-
-        const std::size_t count = build_homeassistant_discovery_messages(
-            current,
-            discovery_messages_scratch_,
-            kMaxDiscoveryMessagesPerDevice);
-        for (std::size_t msg_idx = 0; msg_idx < count; ++msg_idx) {
+void MqttBridge::publish_homeassistant_discovery() noexcept {
+    const auto publish_all = [this](const std::size_t count) noexcept {
+        for (std::size_t i = 0; i < count; ++i) {
+            const HomeAssistantDiscoveryMessage& message = discovery_messages_scratch_[i];
+            if (!transport_enabled_.load(std::memory_order_acquire)) {
+                return false;
+            }
 #ifdef ESP_PLATFORM
-            if (hal_mqtt_publish(
-                    discovery_messages_scratch_[msg_idx].topic,
-                    discovery_messages_scratch_[msg_idx].payload,
-                    true,
-                    kMqttQosAtLeastOnce) ==
-                HAL_MQTT_STATUS_OK) {
-                published_any = true;
+            if (hal_mqtt_publish(message.topic, message.payload, true, kMqttQosAtLeastOnce) != HAL_MQTT_STATUS_OK) {
+                return false;
             }
 #else
-            published_any = true;
+            (void)message;
+            if (!host_publish_ok_) {
+                return false;
+            }
+            ++host_publish_count_;
 #endif
         }
-    }
+        return true;
+    };
 
-    if (force_republish) {
-        discovery_republish_requested_ = false;
+    for (uint16_t i = 0; i < cached_device_count_; ++i) {
+        if (cached_discovery_[i] == DiscoveryWork::kNone) {
+            continue;
+        }
+        service::MqttBridgeDeviceSnapshot device{};
+        {
+            // The MQTT task may update power_on; everything else is ours.
+            service::RuntimeLockGuard guard(state_lock_);
+            device = cached_devices_[i];
+        }
+        // Old short-address entities are deleted before the DeviceId-based ones
+        // are announced (plan S4 MQTT #14/#17).
+        if (cached_discovery_[i] == DiscoveryWork::kPublishAndSweepLegacy &&
+            !publish_all(build_legacy_homeassistant_discovery_tombstones(
+                device.short_addr, discovery_messages_scratch_, kMaxDiscoveryMessagesPerDevice))) {
+            return;
+        }
+        if (device.device_id_hex[0] != '\0' && gateway_id_hex_ready_ &&
+            !publish_all(build_homeassistant_discovery_messages(
+                gateway_id_hex_, device, discovery_messages_scratch_, kMaxDiscoveryMessagesPerDevice))) {
+            return;
+        }
+        cached_discovery_[i] = DiscoveryWork::kNone;
     }
-    return published_any;
 }
 
 uint32_t MqttBridge::next_command_correlation_id() noexcept {
@@ -488,6 +740,7 @@ void MqttBridge::task_entry(void* arg) noexcept {
 
 void MqttBridge::run_loop() noexcept {
     while (started()) {
+        service_transport_lifecycle();
         (void)publish_pending_publications();
         (void)sync_runtime_snapshot();
         (void)publish_pending_publications();
@@ -524,6 +777,13 @@ bool MqttBridge::ensure_task_started() noexcept {
 }
 
 bool MqttBridge::start_transport() noexcept {
+    // Out of memory is the likely cause: free what was created, retry later.
+    const auto fail = [this](const MqttConnectionError error) noexcept {
+        handle_transport_error(error);
+        service::RuntimeLockGuard guard(state_lock_);
+        breaker_.suspend(monotonic_now_ms());
+    };
+
     hal_mqtt_callbacks_t callbacks{};
     callbacks.on_connected = &MqttBridge::on_transport_connected;
     callbacks.on_disconnected = &MqttBridge::on_transport_disconnected;
@@ -539,7 +799,7 @@ bool MqttBridge::start_transport() noexcept {
     }
     if (init_status != HAL_MQTT_STATUS_OK) {
         ESP_LOGW(kTag, "MQTT transport init failed status=%d", static_cast<int>(init_status));
-        handle_transport_error(MqttConnectionError::kInitFailed);
+        fail(MqttConnectionError::kInitFailed);
         return false;
     }
 
@@ -555,19 +815,28 @@ bool MqttBridge::start_transport() noexcept {
 
     if (hal_mqtt_register_callbacks(&callbacks, this) != HAL_MQTT_STATUS_OK) {
         ESP_LOGW(kTag, "MQTT transport callback registration failed");
-        handle_transport_error(MqttConnectionError::kInitFailed);
+        fail(MqttConnectionError::kInitFailed);
         return false;
     }
 
+    // Before starting, so it cannot overwrite an early "connected".
+    {
+        service::RuntimeLockGuard guard(state_lock_);
+        set_runtime_status(true, false, MqttConnectionError::kNone);
+        publish_runtime_status();
+    }
+
+    {
+        service::RuntimeLockGuard guard(state_lock_);
+        breaker_.on_start_attempt(monotonic_now_ms());
+    }
     const hal_mqtt_status_t start_status = hal_mqtt_start();
     if (start_status != HAL_MQTT_STATUS_OK) {
         ESP_LOGW(kTag, "MQTT transport start failed status=%d", static_cast<int>(start_status));
-        handle_transport_error(MqttConnectionError::kStartFailed);
+        fail(MqttConnectionError::kStartFailed);
         return false;
     }
 
-    set_runtime_status(true, false, MqttConnectionError::kNone);
-    publish_runtime_status();
     return true;
 }
 
@@ -576,13 +845,19 @@ bool MqttBridge::subscribe_command_topics() noexcept {
         return true;
     }
 
-    if (hal_mqtt_subscribe(topic_device_config_wildcard(), kMqttQosAtLeastOnce) != HAL_MQTT_STATUS_OK) {
-        ESP_LOGW(kTag, "MQTT config topic subscription failed");
+    // Plan S4 MQTT #13: legacy short-address command wildcards are not
+    // subscribed in production. Only the v1 DeviceId-keyed wildcards are
+    // subscribed here; handle_command_message()'s legacy branch remains in
+    // the binary for host tests/dev-profile use but a real broker never
+    // delivers a legacy-shaped topic to it once this is the only
+    // subscription made.
+    if (hal_mqtt_subscribe(topic_v1_device_config_set_wildcard(), kMqttQosAtLeastOnce) != HAL_MQTT_STATUS_OK) {
+        ESP_LOGW(kTag, "MQTT v1 config topic subscription failed");
         handle_transport_subscribe_failure();
         return false;
     }
-    if (hal_mqtt_subscribe(topic_device_power_set_wildcard(), kMqttQosAtLeastOnce) != HAL_MQTT_STATUS_OK) {
-        ESP_LOGW(kTag, "MQTT power topic subscription failed");
+    if (hal_mqtt_subscribe(topic_v1_device_power_set_wildcard(), kMqttQosAtLeastOnce) != HAL_MQTT_STATUS_OK) {
+        ESP_LOGW(kTag, "MQTT v1 power topic subscription failed");
         handle_transport_subscribe_failure();
         return false;
     }

@@ -13,9 +13,16 @@ idf_component_register(
         "web_handlers_config.cpp"
         "web_handlers_ota.cpp"
         "web_handlers_rcp.cpp"
+        "web_handlers_v1.cpp"
+        "web_handlers_auth.cpp"
+        "web_route_auth_dispatch.cpp"
         "web_handler_common.cpp"
-    INCLUDE_DIRS "include"
-    REQUIRES core service common esp_http_server esp_timer
+        "web_v1_common.cpp"
+        "cert_rotation_self_test.cpp"
+    INCLUDE_DIRS
+        "include"
+        "."
+    REQUIRES core service common app_hal esp_http_client esp_http_server esp_https_server esp_timer
 )
 
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
@@ -34,7 +41,7 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
             "${WEB_UI_STYLE_CSS_GZ}"
             "${WEB_UI_APP_JS_GZ}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${WEB_UI_ASSET_GZ_DIR}"
-        COMMAND "${Python3_EXECUTABLE}" "${WEB_UI_GZIP_SCRIPT}" "${CMAKE_CURRENT_LIST_DIR}/assets/index.html" "${WEB_UI_INDEX_HTML_GZ}"
+        COMMAND "${Python3_EXECUTABLE}" "${WEB_UI_GZIP_SCRIPT}" "${CMAKE_CURRENT_LIST_DIR}/assets/index.html" "${WEB_UI_INDEX_HTML_GZ}" "${CMAKE_CURRENT_LIST_DIR}/assets/style.css" "${CMAKE_CURRENT_LIST_DIR}/assets/app.js"
         COMMAND "${Python3_EXECUTABLE}" "${WEB_UI_GZIP_SCRIPT}" "${CMAKE_CURRENT_LIST_DIR}/assets/style.css" "${WEB_UI_STYLE_CSS_GZ}"
         COMMAND "${Python3_EXECUTABLE}" "${WEB_UI_GZIP_SCRIPT}" "${CMAKE_CURRENT_LIST_DIR}/assets/app.js" "${WEB_UI_APP_JS_GZ}"
         DEPENDS

@@ -6,6 +6,7 @@ usage() {
 Usage: scripts/run_gateway_ota_hil_smoke.sh
 
 Semi-automated HIL smoke for real gateway OTA flow over /api/ota.
+Submits a bare URL: needs a lab build (CONFIG_ZGW_OTA_ALLOW_HTTP_URLS_FOR_TESTING=y).
 
 Required environment:
   GATEWAY_BASE_URL   Base HTTP URL of the gateway, e.g. http://192.168.4.1 or http://zigbee-gateway.local

@@ -11,9 +11,20 @@
 #include "hal_ota.h"
 #include "ota_trust_store.hpp"
 
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+
 namespace service {
 
 namespace {
+
+// Only lab builds that accept plain HTTP also accept a bare URL.
+#if defined(CONFIG_ZGW_OTA_ALLOW_HTTP_URLS_FOR_TESTING) && CONFIG_ZGW_OTA_ALLOW_HTTP_URLS_FOR_TESTING
+constexpr bool kSignedManifestRequired = false;
+#else
+constexpr bool kSignedManifestRequired = true;
+#endif
 
 bool has_prefix(const char* value, const char* prefix) noexcept {
     if (value == nullptr || prefix == nullptr) {
@@ -207,7 +218,7 @@ OtaManifestValidationStatus validate_ota_manifest(
 #endif
     }
 
-    if (!is_valid_sha256_hex(manifest.sha256.data())) {
+    if (!is_valid_sha256_hex(manifest.sha256.data()) || (kSignedManifestRequired && is_empty(manifest.sha256))) {
         return OtaManifestValidationStatus::kInvalidSha256;
     }
 
@@ -232,7 +243,7 @@ OtaManifestValidationStatus validate_ota_manifest(
         return OtaManifestValidationStatus::kDowngradeRejected;
     }
 
-    if (has_any_signature_material(manifest)) {
+    if (kSignedManifestRequired || has_any_signature_material(manifest)) {
         if (!has_complete_signature_material(manifest)) {
             return OtaManifestValidationStatus::kMissingSignature;
         }

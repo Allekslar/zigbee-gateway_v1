@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include "core_registry.hpp"
 #include "effect_executor.hpp"
@@ -45,6 +46,10 @@ extern "C" esp_err_t httpd_register_uri_handler(httpd_handle_t handle, const htt
     (void)handle;
     (void)uri_handler;
     ++g_register_call_count;
+    return ESP_OK;
+}
+
+extern "C" esp_err_t httpd_resp_set_hdr(httpd_req_t*, const char*, const char*) {
     return ESP_OK;
 }
 
@@ -98,6 +103,11 @@ extern "C" esp_err_t httpd_query_key_value(const char* qry, const char* key, cha
     return ESP_OK;
 }
 
+extern "C" bool hal_ota_platform_verify_manifest_signature(
+    const char*, size_t, const char*, const char*, const char* signature_hex) {
+    return std::strcmp(signature_hex, "900d") == 0;
+}
+
 extern "C" int hal_ota_platform_perform_https_update(
     const hal_ota_https_request_t* request,
     hal_ota_progress_cb_t progress_cb,
@@ -130,6 +140,22 @@ extern "C" int hal_ota_platform_perform_https_update(
     return 0;
 }
 
+std::vector<int> open_connections() {
+    std::vector<int> open;
+    for (const int connection : mock_httpd_connections) {
+        if (connection != -1) {
+            open.push_back(connection);
+        }
+    }
+    std::sort(open.begin(), open.end());
+    return open;
+}
+
+void open_connection(int connection, bool update_running) {
+    *std::find(std::begin(mock_httpd_connections), std::end(mock_httpd_connections), -1) = connection;
+    web_ui::note_connection_opened(nullptr, connection, update_running);
+}
+
 uint32_t extract_request_id(const std::string& response) {
     const std::string token = "\"request_id\":";
     const std::size_t pos = response.find(token);
@@ -155,6 +181,10 @@ int main() {
 
     httpd_req_t req{};
     req.user_ctx = &route_ctx;
+    req.mock_sockfd = 53;
+    for (const int connection : {51, 52, 53, 54}) {
+        open_connection(connection, false);
+    }
 
     g_last_response.clear();
     g_last_status.clear();
@@ -174,6 +204,16 @@ int main() {
     assert(g_last_response.find("\"error\":\"invalid_url\"") != std::string::npos);
 
     g_request_body = "{\"url\":\"https://updates.local/gateway.bin\",\"target_version\":\"1.2.3\"}";
+    req.content_len = static_cast<int>(g_request_body.size());
+    g_last_response.clear();
+    assert(web_ui::ota_post_handler(&req) == ESP_OK);
+    assert(g_last_response.find("\"error\":\"invalid_ota_manifest\"") != std::string::npos);
+    assert(open_connections() == (std::vector<int>{51, 52, 53, 54}));  // a refused update closes nothing
+
+    g_request_body =
+        "{\"url\":\"https://updates.local/gateway.bin\",\"target_version\":\"1.2.3\","
+        "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"signature_algo\":\"ecdsa-p256-sha256\","
+        "\"signature_key_id\":\"ota-release-v1\",\"signature\":\"900d\"}";
     assert(g_request_body.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
     req.content_len = static_cast<int>(g_request_body.size());
     g_last_response.clear();
@@ -182,6 +222,15 @@ int main() {
     assert(g_last_status != "400 Bad Request");
     assert(g_last_response.find("\"error\":\"invalid_body\"") == std::string::npos);
     const uint32_t request_id = extract_request_id(g_last_response);
+    // The download needs the memory: only the connection that asked for the update stays.
+    assert(open_connections() == (std::vector<int>{53}));
+    assert(runtime.is_ota_in_progress());
+
+    // While the update runs, the two newest connections stay.
+    open_connection(51, true);
+    assert(open_connections() == (std::vector<int>{51, 53}));
+    open_connection(52, true);
+    assert(open_connections() == (std::vector<int>{51, 52}));
 
     g_query_string = "request_id=" + std::to_string(request_id);
     g_last_response.clear();
@@ -190,6 +239,10 @@ int main() {
     assert(g_last_response.find("\"status\":\"queued\"") != std::string::npos);
 
     assert(runtime.process_pending() == 0U);
+    assert(!runtime.is_ota_in_progress());
+    open_connection(53, false);
+    open_connection(54, false);
+    assert(open_connections() == (std::vector<int>{51, 52, 53, 54}));
 
     g_last_response.clear();
     assert(web_ui::ota_get_handler(&req) == ESP_OK);
@@ -232,7 +285,8 @@ int main() {
     assert(g_last_response.find("\"error\":\"invalid_body\"") == std::string::npos);
 
     g_request_body =
-        "{\"url\":\"https://updates.local/gateway.bin\",\"project\":\"foreign-project\"}";
+        "{\"url\":\"https://updates.local/gateway.bin\",\"project\":\"foreign-project\","
+        "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}";
     assert(g_request_body.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
     req.content_len = static_cast<int>(g_request_body.size());
     g_last_response.clear();

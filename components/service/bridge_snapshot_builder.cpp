@@ -54,6 +54,12 @@ bool BridgeSnapshotBuilder::build_mqtt_snapshot(MqttBridgeSnapshot* out) const n
 
         MqttBridgeDeviceSnapshot& mqtt_device = out->devices[out->device_count++];
         mqtt_device.short_addr = device.short_addr;
+        if (device.device_id.valid() &&
+            device.device_id.format(mqtt_device.device_id_hex.data(), mqtt_device.device_id_hex.size())) {
+            mqtt_device.device_id_hex[core::DeviceId::kHexLength] = '\0';
+        } else {
+            mqtt_device.device_id_hex[0] = '\0';
+        }
         mqtt_device.online = device.online;
         mqtt_device.power_on = device.power_on;
         mqtt_device.has_temperature = device.has_temperature;
@@ -114,6 +120,18 @@ bool BridgeSnapshotBuilder::build_matter_snapshot(MatterBridgeSnapshot* out) con
             matter_device.primary_class = MatterBridgeDeviceClass::kOccupancy;
         } else if (matter_device.has_contact) {
             matter_device.primary_class = MatterBridgeDeviceClass::kContact;
+        }
+
+        // Read-only lookup: allocation itself happens in
+        // ServiceRuntime::sync_matter_endpoint_allocations(), which runs
+        // (and persists any new assignment) before this snapshot is
+        // rebuilt, so build_matter_snapshot() can stay a pure read and
+        // this class can stay const-correct throughout.
+        if (matter_endpoint_registry_ != nullptr) {
+            uint8_t endpoint = 0U;
+            if (matter_endpoint_registry_->find(device.device_id, &endpoint)) {
+                matter_device.endpoint = endpoint;
+            }
         }
     }
 

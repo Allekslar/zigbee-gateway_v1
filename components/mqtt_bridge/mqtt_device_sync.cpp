@@ -4,22 +4,38 @@
 #include "mqtt_bridge.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
 namespace mqtt_bridge {
 namespace {
 
+uint32_t monotonic_now_ms() noexcept {
+    using clock = std::chrono::steady_clock;
+    const auto now = clock::now().time_since_epoch();
+    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
 bool is_active_device(const service::MqttBridgeDeviceSnapshot& device) noexcept {
     return device.short_addr != service::kUnknownShortAddr && device.online;
 }
 
-const service::MqttBridgeDeviceSnapshot* find_device_by_short(
+// Identity-keyed lookup (plan S4 MQTT #15): a device is "the same device"
+// across syncs iff its DeviceId matches, regardless of short_addr, so a
+// short_addr remap is a locator update, not a disappearance+recreation --
+// this is what keeps a remap from ever touching a legacy topic again
+// after cutover (only the one-time first-sync tombstone sweep below ever
+// writes to a legacy topic, and it fires at most once per boot).
+const service::MqttBridgeDeviceSnapshot* find_device_by_device_id_hex(
     const service::MqttBridgeDeviceSnapshot* devices,
     const uint16_t count,
-    const uint16_t short_addr) noexcept {
+    const char* device_id_hex) noexcept {
+    if (devices == nullptr || device_id_hex == nullptr || device_id_hex[0] == '\0') {
+        return nullptr;
+    }
     for (uint16_t i = 0; i < count; ++i) {
-        if (devices[i].short_addr == short_addr) {
+        if (devices[i].device_id_hex[0] != '\0' && std::strcmp(devices[i].device_id_hex.data(), device_id_hex) == 0) {
             return &devices[i];
         }
     }
@@ -47,42 +63,25 @@ bool telemetry_fields_equal(
            a.last_report_at_ms == b.last_report_at_ms;
 }
 
-bool build_availability_publication(
-    const uint16_t short_addr,
+bool build_v1_availability_publication(
+    const char* gateway_id_hex,
+    const char* device_id_hex,
+    const uint32_t revision,
     const bool online,
     MqttPublishedMessage* out) noexcept {
     if (out == nullptr) {
         return false;
     }
 
-    if (!topic_device_availability(short_addr, out->topic, sizeof(out->topic))) {
+    if (!topic_v1_device_availability(device_id_hex, out->topic, sizeof(out->topic))) {
         return false;
     }
 
-    const int written = std::snprintf(out->payload, sizeof(out->payload), "%s", online ? "online" : "offline");
-    if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(out->payload)) {
-        return false;
-    }
-
-    out->retain = true;
-    return true;
-}
-
-bool build_state_publication(const service::MqttBridgeDeviceSnapshot& device, MqttPublishedMessage* out) noexcept {
-    if (out == nullptr) {
-        return false;
-    }
-
-    if (!topic_device_state(device.short_addr, out->topic, sizeof(out->topic))) {
-        return false;
-    }
-
-    const int written = std::snprintf(
-        out->payload,
-        sizeof(out->payload),
-        "{\"power_on\":%s}",
-        device.power_on ? "true" : "false");
-    if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(out->payload)) {
+    std::size_t payload_len = 0U;
+    if (!serialize_v1_availability_payload(
+            gateway_id_hex, device_id_hex, revision, online, monotonic_now_ms(), out->payload, sizeof(out->payload),
+            &payload_len) ||
+        payload_len == 0U) {
         return false;
     }
 
@@ -90,14 +89,47 @@ bool build_state_publication(const service::MqttBridgeDeviceSnapshot& device, Mq
     return true;
 }
 
-bool build_telemetry_publication(
+bool build_v1_state_publication(
+    const char* gateway_id_hex,
+    const uint32_t revision,
     const service::MqttBridgeDeviceSnapshot& device,
     MqttPublishedMessage* out) noexcept {
     if (out == nullptr) {
         return false;
     }
 
-    if (!topic_device_telemetry(device.short_addr, out->topic, sizeof(out->topic))) {
+    if (!topic_v1_device_state(device.device_id_hex.data(), out->topic, sizeof(out->topic))) {
+        return false;
+    }
+
+    std::size_t payload_len = 0U;
+    if (!serialize_v1_state_payload(
+            gateway_id_hex,
+            device.device_id_hex.data(),
+            revision,
+            device.power_on,
+            monotonic_now_ms(),
+            out->payload,
+            sizeof(out->payload),
+            &payload_len) ||
+        payload_len == 0U) {
+        return false;
+    }
+
+    out->retain = true;
+    return true;
+}
+
+bool build_v1_telemetry_publication(
+    const char* gateway_id_hex,
+    const uint32_t revision,
+    const service::MqttBridgeDeviceSnapshot& device,
+    MqttPublishedMessage* out) noexcept {
+    if (out == nullptr) {
+        return false;
+    }
+
+    if (!topic_v1_device_telemetry(device.device_id_hex.data(), out->topic, sizeof(out->topic))) {
         return false;
     }
 
@@ -120,10 +152,36 @@ bool build_telemetry_publication(
     snapshot.timestamp_ms = device.last_report_at_ms;
 
     std::size_t payload_len = 0;
-    if (!serialize_sensor_payload(snapshot, out->payload, sizeof(out->payload), &payload_len) || payload_len == 0U) {
+    if (!serialize_v1_sensor_payload(
+            gateway_id_hex, device.device_id_hex.data(), revision, snapshot, out->payload, sizeof(out->payload),
+            &payload_len) ||
+        payload_len == 0U) {
         return false;
     }
 
+    out->retain = true;
+    return true;
+}
+
+// One-time legacy retained-topic cleanup (plan S4 MQTT #14): an empty
+// retained payload clears whatever real content the legacy topic tree
+// carried before this firmware's v1 cutover. Takes a legacy topic builder
+// by function pointer so the three legacy topics (state/telemetry/
+// availability) share one implementation instead of three near-identical
+// copies.
+bool build_legacy_tombstone_publication(
+    bool (*legacy_topic_builder)(uint16_t, char*, std::size_t),
+    const uint16_t short_addr,
+    MqttPublishedMessage* out) noexcept {
+    if (out == nullptr || legacy_topic_builder == nullptr) {
+        return false;
+    }
+
+    if (!legacy_topic_builder(short_addr, out->topic, sizeof(out->topic))) {
+        return false;
+    }
+
+    out->payload[0] = '\0';
     out->retain = true;
     return true;
 }
@@ -135,78 +193,158 @@ std::size_t MqttBridge::sync_snapshot(const service::MqttBridgeSnapshot& snapsho
         return 0U;
     }
 
-    pending_publication_count_ = 0;
-    auto enqueue_publication = [&](const MqttPublishedMessage& publication) noexcept -> bool {
-        if (pending_publication_count_ >= kMaxMqttPublicationsPerSync) {
-            return false;
+    if (!ensure_publication_queue()) {
+        return 0U;  // No memory: leave the cache alone, the next pass retries.
+    }
+
+    // A device is staged completely or not at all, so what is committed to the
+    // cache is exactly what was queued. Devices that do not fit are carried
+    // over to the next pass. Messages still queued (a failed publish, or a power
+    // command that arrived meanwhile) are kept: the cache already counts them.
+    std::size_t staged = pending_publication_count_;
+    bool device_overflowed = false;
+    const auto enqueue_publication = [&](const MqttPublishedMessage& publication) noexcept {
+        if (staged >= pending_publication_capacity_) {
+            device_overflowed = true;
+            return;
         }
-        pending_publications_[pending_publication_count_++] = publication;
-        return true;
+        pending_publications_[staged++] = publication;
     };
 
-    uint16_t next_count = 0;
+    // The legacy sweep covers the devices present at the first sync after
+    // start()/reset_sync_cache() (plan #14), over several passes if they do not
+    // all fit. Later devices and remaps leave legacy topics alone (#15).
+    const bool first_sync = !cache_initialized_;
+    const bool legacy_sweep = first_sync || legacy_sweep_incomplete_;
+    bool new_device_deferred = false;
+    ensure_gateway_id_hex();
 
-    for (std::size_t i = 0; i < snapshot.device_count && next_count < snapshot.devices.size(); ++i) {
+    uint16_t next_count = 0;
+    const auto keep = [&](const service::MqttBridgeDeviceSnapshot& device,
+                          const bool needs_publish,
+                          const DiscoveryWork discovery) noexcept {
+        sync_discovery_scratch_[next_count] = discovery;
+        sync_devices_scratch_[next_count] = device;
+        sync_needs_publish_scratch_[next_count] = needs_publish;
+        ++next_count;
+    };
+
+    for (std::size_t i = 0; i < snapshot.device_count && i < snapshot.devices.size(); ++i) {
         const service::MqttBridgeDeviceSnapshot& current = snapshot.devices[i];
         if (!is_active_device(current)) {
             continue;
         }
 
-        sync_devices_scratch_[next_count++] = current;
-
+        const bool publishable = current.device_id_hex[0] != '\0' && gateway_id_hex_ready_;
         const service::MqttBridgeDeviceSnapshot* previous = nullptr;
-        if (cache_initialized_) {
-            previous = find_device_by_short(cached_devices_, cached_device_count_, current.short_addr);
+        if (!first_sync && current.device_id_hex[0] != '\0') {
+            previous = find_device_by_device_id_hex(cached_devices_, cached_device_count_, current.device_id_hex.data());
         }
 
-        bool publish_availability = false;
-        bool publish_state = false;
-        bool publish_telemetry = false;
-
-        if (previous == nullptr) {
-            publish_availability = true;
-            publish_state = true;
-            publish_telemetry = true;
-        } else {
-            publish_state = previous->power_on != current.power_on;
-            publish_telemetry = !telemetry_fields_equal(*previous, current);
+        const std::size_t cached_index = previous != nullptr ? static_cast<std::size_t>(previous - cached_devices_) : 0U;
+        const bool full = previous == nullptr || cached_needs_publish_[cached_index];
+        DiscoveryWork discovery = previous != nullptr ? cached_discovery_[cached_index] : DiscoveryWork::kNone;
+        if (publishable && discovery == DiscoveryWork::kNone && (full || discovery_schema_changed(*previous, current))) {
+            discovery = DiscoveryWork::kPublish;
         }
 
+        const std::size_t staged_before = staged;
+        device_overflowed = false;
         MqttPublishedMessage publication{};
-        if (publish_availability && build_availability_publication(current.short_addr, true, &publication)) {
-            (void)enqueue_publication(publication);
+
+        // Devices without an identity cannot be told apart between passes, so
+        // they are swept on the first pass only.
+        if (legacy_sweep && previous == nullptr && (first_sync || publishable)) {
+            discovery = DiscoveryWork::kPublishAndSweepLegacy;
+            if (build_legacy_tombstone_publication(&topic_device_state, current.short_addr, &publication)) {
+                enqueue_publication(publication);
+            }
+            if (build_legacy_tombstone_publication(&topic_device_telemetry, current.short_addr, &publication)) {
+                enqueue_publication(publication);
+            }
+            if (build_legacy_tombstone_publication(&topic_device_availability, current.short_addr, &publication)) {
+                enqueue_publication(publication);
+            }
         }
-        if (publish_state && build_state_publication(current, &publication)) {
-            (void)enqueue_publication(publication);
+
+        if (publishable) {
+            if (full && build_v1_availability_publication(
+                            gateway_id_hex_, current.device_id_hex.data(), snapshot.revision, true, &publication)) {
+                enqueue_publication(publication);
+            }
+            if ((full || previous->power_on != current.power_on) &&
+                build_v1_state_publication(gateway_id_hex_, snapshot.revision, current, &publication)) {
+                enqueue_publication(publication);
+            }
+            if ((full || !telemetry_fields_equal(*previous, current)) &&
+                build_v1_telemetry_publication(gateway_id_hex_, snapshot.revision, current, &publication)) {
+                enqueue_publication(publication);
+            }
         }
-        if (publish_telemetry && build_telemetry_publication(current, &publication)) {
-            (void)enqueue_publication(publication);
+
+        if (!device_overflowed) {
+            keep(current, !publishable, discovery);
+            continue;
+        }
+        staged = staged_before;
+        if (previous != nullptr) {
+            keep(*previous, cached_needs_publish_[cached_index], discovery);
+        } else {
+            new_device_deferred = true;
         }
     }
 
-    if (cache_initialized_) {
-        for (uint16_t i = 0; i < cached_device_count_; ++i) {
-            const uint16_t short_addr = cached_devices_[i].short_addr;
-            if (find_device_by_short(sync_devices_scratch_, next_count, short_addr) != nullptr) {
-                continue;
+    // Remember devices that disappeared.
+    for (uint16_t i = 0; !first_sync && i < cached_device_count_; ++i) {
+        const char* id = cached_devices_[i].device_id_hex.data();
+        if (id[0] != '\0' &&
+            find_device_by_device_id_hex(sync_devices_scratch_, next_count, id) == nullptr) {
+            // Listed already if it came and went while deferred.
+            bool listed = false;
+            for (uint16_t j = 0; j < pending_offline_count_; ++j) {
+                if (std::strcmp(pending_offline_[j].device_id_hex, id) == 0) {
+                    pending_offline_[j].queued = false;
+                    listed = true;
+                }
             }
-
-            MqttPublishedMessage availability{};
-            if (build_availability_publication(short_addr, false, &availability)) {
-                (void)enqueue_publication(availability);
+            if (!listed) {
+                if (pending_offline_count_ == service::kServiceMaxDevices) {
+                    pending_offline_[0] = pending_offline_[--pending_offline_count_];
+                }
+                PendingOffline& entry = pending_offline_[pending_offline_count_++];
+                entry = PendingOffline{};
+                std::snprintf(entry.device_id_hex, sizeof(entry.device_id_hex), "%s", id);
             }
         }
     }
+    for (uint16_t i = 0; gateway_id_hex_ready_ && i < pending_offline_count_;) {
+        PendingOffline& entry = pending_offline_[i];
+        if (find_device_by_device_id_hex(sync_devices_scratch_, next_count, entry.device_id_hex) != nullptr) {
+            entry = pending_offline_[--pending_offline_count_];  // Back again.
+            continue;
+        }
+        MqttPublishedMessage availability{};
+        if (!entry.queued && build_v1_availability_publication(
+                                 gateway_id_hex_, entry.device_id_hex, snapshot.revision, false, &availability)) {
+            device_overflowed = false;
+            enqueue_publication(availability);
+            entry.queued = !device_overflowed;
+        }
+        ++i;
+    }
 
-    std::memcpy(cached_devices_, sync_devices_scratch_, sizeof(sync_devices_scratch_));
+    std::memcpy(cached_devices_, sync_devices_scratch_, sizeof(cached_devices_));
+    std::memcpy(cached_needs_publish_, sync_needs_publish_scratch_, sizeof(cached_needs_publish_));
+    std::memcpy(cached_discovery_, sync_discovery_scratch_, sizeof(cached_discovery_));
     cached_device_count_ = next_count;
     cache_initialized_ = true;
-
-    return pending_publication_count_;
+    legacy_sweep_incomplete_ = legacy_sweep && new_device_deferred;
+    pending_publication_count_ = staged;
+    return staged;
 }
 
 std::size_t MqttBridge::drain_publications(MqttPublishedMessage* out, const std::size_t capacity) noexcept {
-    if (out == nullptr || capacity == 0U || pending_publication_count_ == 0U) {
+    if (out == nullptr || capacity == 0U || pending_publications_ == nullptr || pending_publication_count_ == 0U) {
         return 0U;
     }
 

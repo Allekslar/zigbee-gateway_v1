@@ -29,6 +29,7 @@ enum class CoreEventType : uint8_t {
     kDeviceReportingConfigured,
     kDeviceTelemetryUpdated,
     kDeviceStale,
+    kDeviceUnreachable,  // no answer any more: kept, but offline until heard again
     kDeviceAdded = kDeviceJoined,
     kDeviceRemoved = kDeviceLeft,
 };

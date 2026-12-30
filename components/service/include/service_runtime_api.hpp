@@ -11,6 +11,7 @@
 #include "config_manager.hpp"
 #include "connectivity_manager.hpp"
 #include "device_descriptor_store.hpp"
+#include "gateway_id.hpp"
 #include "matter_runtime_api.hpp"
 #include "network_manager.hpp"
 #include "ota_manifest.hpp"
@@ -43,7 +44,7 @@ struct ZigbeeReadAttributeResult {
     uint8_t endpoint{0};
     uint16_t cluster_id{0};
     uint16_t attribute_id{0};
-    bool success{false};
+    ZigbeeResult result{ZigbeeResult::kFailed};
     const uint8_t* value{nullptr};
     uint8_t value_len{0};
 };
@@ -137,6 +138,38 @@ enum class NetworkOperationPollStatus : uint8_t {
     kScanQueued = 1,
     kScanInProgress = 2,
     kReady = 3,
+};
+
+// Unified operation-result poll (plan S4 HTTP #1: GET /api/v1/operations/
+// {operation_id}; a distinct unit of work called out explicitly in
+// docs/architecture/HTTP_API_V1.md Section 4.1). OperationResultStore
+// tracks network/config/OTA/RCP results as four separate typed queues,
+// each keyed by a request_id drawn from one shared global counter
+// (next_operation_request_id()) -- request_ids across domains can never
+// collide, so a poll can safely dispatch by trying each domain in turn
+// and reporting which one claimed the id.
+enum class OperationDomain : uint8_t {
+    kUnknown = 0,
+    kNetwork = 1,
+    kConfig = 2,
+    kOta = 3,
+    kRcpUpdate = 4,
+};
+
+// Collapses each domain's own finer-grained mid-flight states (scan
+// queued/in-progress, OTA downloading, RCP applying) into one generic
+// kInProgress for this domain-agnostic poll surface; the full
+// domain-specific detail is still available by fetching the result once
+// kReady (take_network_result()/take_ota_result()/etc.).
+enum class OperationPollStatus : uint8_t {
+    kUnknown = 0,     // request_id not tracked in any domain
+    kInProgress = 1,
+    kReady = 2,
+};
+
+struct OperationStatusSnapshot {
+    OperationDomain domain{OperationDomain::kUnknown};
+    OperationPollStatus status{OperationPollStatus::kUnknown};
 };
 
 enum class OtaStage : uint8_t {
@@ -319,7 +352,21 @@ struct OtaResult {
 };
 
 struct DevicesApiDeviceSnapshot {
+    // Canonical durable identity (FD-01), pre-formatted as exactly 16
+    // lowercase hex characters + a null terminator so adapters (web_ui) can
+    // copy it into JSON without ever naming core::DeviceId directly
+    // (INV-M030). Always populated: a device only appears in this snapshot
+    // at all when its DeviceId is valid (see DevicesApiSnapshotBuilder).
+    std::array<char, core::DeviceId::kHexLength + 1U> device_id_hex{};
+    // short_addr is a diagnostic locator only (FD-01), never identity. It is
+    // meaningful only when has_locator is true -- callers must serialize it
+    // as JSON null otherwise, per plan S4 HTTP #2 ("short_addr always
+    // present as a nullable diagnostic field").
+    bool has_locator{false};
     uint16_t short_addr{kUnknownShortAddr};
+    // Monotonically increasing per DeviceLocatorRegistry::remap() call;
+    // meaningful only when has_locator is true.
+    uint32_t locator_revision{0};
     bool online{false};
     bool power_on{false};
     DeviceReportingState reporting_state{DeviceReportingState::kUnknown};
@@ -356,6 +403,11 @@ struct DevicesApiSnapshot {
 
 struct MqttBridgeDeviceSnapshot {
     uint16_t short_addr{kUnknownShortAddr};
+    // Empty (device_id_hex[0] == '\0') when the device's identity has not
+    // resolved to a valid DeviceId yet (plan S4 MQTT #10-#12: v1 topics are
+    // DeviceId-keyed, so a device without one cannot be published under a
+    // v1 topic and is skipped by v1 publishing until it resolves).
+    std::array<char, core::DeviceId::kHexLength + 1U> device_id_hex{};
     bool online{false};
     bool power_on{false};
     bool has_temperature{false};
@@ -389,6 +441,31 @@ public:
     virtual void set_capabilities(const RuntimeCapabilities& capabilities) noexcept = 0;
     virtual RuntimeCapabilities capabilities() const noexcept = 0;
 
+    // Resolves a canonical 16-lowercase-hex-character DeviceId string (as
+    // used in /api/v1 device-scoped URL paths) to a current short_addr for
+    // command dispatch, without ever exposing core::DeviceId to callers
+    // (INV-M030: web_ui adapters must not name core:: symbols). String-in,
+    // string-free-out by design.
+    enum class DeviceIdResolveStatus : uint8_t {
+        kResolved = 0,          // known identity with a current locator; *out_short_addr is valid.
+        kMalformedHex = 1,      // not exactly 16 lowercase hex characters.
+        kUnknownDevice = 2,     // well-formed hex, but no device with that identity is known to Core.
+        kNoCurrentLocator = 3,  // known identity, but it has no current locator (offline/not yet joined).
+    };
+    virtual DeviceIdResolveStatus resolve_short_addr_for_device_id_hex(
+        const char* device_id_hex, uint16_t* out_short_addr) noexcept = 0;
+
+    // The name a person gave to a device, by its DeviceId in hex. It is not
+    // part of DevicesApiSnapshot, which is copied several times on the stack:
+    // names would add 4 KB to every copy. An empty name removes it.
+    virtual DeviceNameResult set_device_name(const char* device_id_hex, const char* name) noexcept = 0;
+    virtual bool get_device_name(const char* device_id_hex, char* out, std::size_t out_capacity) const noexcept = 0;
+
+    // Canonical gateway identity (plan FD-17, S4 slice): the factory base
+    // MAC, resolved once at construction and stable for the process
+    // lifetime. Never derived from mutable network configuration.
+    virtual common::GatewayId gateway_id() const noexcept = 0;
+
     virtual uint32_t next_operation_request_id() noexcept override = 0;
     virtual CommandSubmitStatus post_device_power_request(
         const DevicePowerCommandRequest& request) noexcept override = 0;
@@ -397,6 +474,9 @@ public:
         uint32_t issued_at_ms) noexcept = 0;
     virtual bool post_config_write(const ConfigWriteRequest& request) noexcept = 0;
     virtual bool post_reporting_profile_write(const ConfigManager::ReportingProfile& profile) noexcept = 0;
+    // Looks up the DeviceId currently mapped to short_addr in the locator
+    // registry; returns an invalid (default) DeviceId when unresolved.
+    virtual core::DeviceId resolve_device_id_for_short_addr(uint16_t short_addr) noexcept = 0;
     virtual bool post_network_scan(uint32_t request_id) noexcept = 0;
     virtual bool post_network_connect(
         uint32_t request_id,
@@ -418,6 +498,7 @@ public:
     virtual bool build_network_api_snapshot(NetworkApiSnapshot* out) const noexcept = 0;
     virtual bool build_config_api_snapshot(ConfigApiSnapshot* out) const noexcept = 0;
     virtual bool build_ota_api_snapshot(OtaApiSnapshot* out) const noexcept = 0;
+    virtual bool is_ota_in_progress() const noexcept = 0;
     virtual bool build_rcp_update_api_snapshot(RcpUpdateApiSnapshot* out) const noexcept = 0;
     virtual bool build_mqtt_bridge_snapshot(MqttBridgeSnapshot* out) const noexcept = 0;
     virtual bool build_matter_bridge_snapshot(MatterBridgeSnapshot* out) const noexcept override = 0;
@@ -428,6 +509,7 @@ public:
     virtual NetworkOperationPollStatus get_network_operation_poll_status(uint32_t request_id) const noexcept = 0;
     virtual OtaPollStatus get_ota_poll_status(uint32_t request_id) const noexcept = 0;
     virtual RcpUpdatePollStatus get_rcp_update_poll_status(uint32_t request_id) const noexcept = 0;
+    virtual OperationStatusSnapshot poll_operation_status(uint32_t request_id) const noexcept = 0;
     virtual bool is_scan_request_queued(uint32_t request_id) const noexcept = 0;
     virtual bool is_scan_request_in_progress(uint32_t request_id) const noexcept = 0;
     virtual bool initialize_hal_adapter() noexcept = 0;

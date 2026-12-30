@@ -48,15 +48,17 @@ void store_snapshot(detail::SnapshotStorage<T>* storage, const T& value) noexcep
 
 }  // namespace
 
-ReadModelCoordinator::ReadModelCoordinator(core::CoreRegistry& registry) noexcept
-    : bridge_snapshot_builder_(registry) {}
+ReadModelCoordinator::ReadModelCoordinator(
+    core::CoreRegistry& registry, const MatterEndpointRegistry& matter_endpoint_registry) noexcept
+    : bridge_snapshot_builder_(registry, matter_endpoint_registry) {}
 
 bool ReadModelCoordinator::publish_devices_api_snapshot(
     const core::CoreState& state,
     const DeviceRuntimeSnapshot& runtime_snapshot,
-    const DeviceDescriptorStore& identity_store) const noexcept {
+    const DeviceDescriptorStore& identity_store,
+    const DeviceLocatorRegistry& locator_registry) const noexcept {
     DevicesApiSnapshot snapshot{};
-    if (!devices_api_snapshot_builder_.build(state, runtime_snapshot, identity_store, &snapshot)) {
+    if (!devices_api_snapshot_builder_.build(state, runtime_snapshot, identity_store, locator_registry, &snapshot)) {
         return false;
     }
 
