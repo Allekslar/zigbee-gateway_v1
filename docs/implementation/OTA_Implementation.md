@@ -566,7 +566,7 @@ Implementation notes:
 Example success run:
 
 ```bash
-GATEWAY_BASE_URL=http://192.168.178.171 \
+GATEWAY_BASE_URL=http://<gateway> \
 OTA_MANIFEST_PATH=dist/ota/staging/1.2.3/ota-manifest.json \
 SERVE_DIR=dist \
 HTTP_PORT=8877 \
@@ -577,7 +577,7 @@ LOG_PATH=gateway-ota-signoff.log \
 Example negative run:
 
 ```bash
-GATEWAY_BASE_URL=http://192.168.178.171 \
+GATEWAY_BASE_URL=http://<gateway> \
 OTA_MANIFEST_PATH=dist/ota/staging/1.2.3/ota-manifest.json \
 SCENARIO=tampered-signature \
 LOG_PATH=gateway-ota-signoff.log \
