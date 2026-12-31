@@ -88,6 +88,7 @@ extern int mock_httpd_connections[6];
 #endif
 #endif
 
+#include "json_text.hpp"
 #include "web_routes.hpp"
 
 namespace web_ui {
@@ -101,10 +102,7 @@ bool find_json_bool_field(const char* body, const char* key, bool* out) noexcept
 bool has_json_field(const char* body, const char* key) noexcept;
 // Decodes escapes. A value that is malformed or too long leaves `out` empty.
 bool find_json_string_field(const char* body, const char* key, char* out, std::size_t out_capacity) noexcept;
-// Escapes text for a JSON string. Text from devices can hold anything, so an
-// invalid UTF-8 byte becomes "?". The worst case is 6 bytes for one; text that
-// does not fit is cut at a whole character. Always terminates `out`.
-void escape_json_text(const char* text, char* out, std::size_t out_capacity) noexcept;
+using common::escape_json_text;
 uint32_t allocate_correlation_id(WebRouteContext* context) noexcept;
 esp_err_t send_json_error(httpd_req_t* req, const char* status, const char* message) noexcept;
 

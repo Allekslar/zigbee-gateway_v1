@@ -11,6 +11,8 @@
 extern "C" {
 #endif
 
+#define HAL_MQTT_WILL_PAYLOAD_MAX_LEN 96U
+
 typedef enum {
     HAL_MQTT_STATUS_OK = 0,
     HAL_MQTT_STATUS_INVALID_ARG = 1,
@@ -39,6 +41,10 @@ typedef struct {
     const char* client_id;
     const char* username;
     const char* password;
+    // Last will: the broker publishes it, retained, when the connection breaks.
+    // Also sent before the client is released on purpose. NULL: none.
+    const char* will_topic;
+    const char* will_payload;
     uint16_t keepalive_sec;
     uint32_t network_timeout_ms;
     uint32_t reconnect_timeout_ms;

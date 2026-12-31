@@ -55,6 +55,6 @@ bool serialize_v1_sensor_payload(
     std::size_t* out_len) noexcept;
 
 bool serialize_v1_gateway_state_payload(
-    const char* gateway_id_hex, char* out, std::size_t out_size, std::size_t* out_len) noexcept;
+    const char* gateway_id_hex, bool online, char* out, std::size_t out_size, std::size_t* out_len) noexcept;
 
 }  // namespace mqtt_bridge

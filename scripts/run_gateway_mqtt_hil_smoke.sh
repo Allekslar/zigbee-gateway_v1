@@ -13,7 +13,6 @@ Environment variables:
   MQTT_PORT           MQTT broker port (default: 1883)
   MQTT_USER           MQTT username (optional)
   MQTT_PASS           MQTT password (optional)
-  MQTT_TOPIC_ROOT     MQTT topic root (default: zigbee-gateway)
   JOIN_SECONDS        Join window duration in seconds (default: 30)
   POWER_READY_SEC     Max wait for ON/OFF state publication after MQTT command (default: 30)
   POWER_RETRY_SEC     Retry cadence for MQTT ON/OFF command publish (default: 3)
@@ -29,7 +28,7 @@ The script performs:
 2. Opens a join window and waits for one new device.
 3. Verifies retained MQTT publications for availability/state/telemetry of the joined device.
 4. Sends ON and OFF via MQTT and verifies resulting state publication.
-5. Removes the device via HTTP API and verifies retained availability=offline on the broker.
+5. Removes the device via HTTP API and verifies the retained availability (online=false) on the broker.
 
 Requires:
   - curl
@@ -49,7 +48,7 @@ MQTT_HOST="${MQTT_HOST:-}"
 MQTT_PORT="${MQTT_PORT:-1883}"
 MQTT_USER="${MQTT_USER:-}"
 MQTT_PASS="${MQTT_PASS:-}"
-MQTT_TOPIC_ROOT="${MQTT_TOPIC_ROOT:-zigbee-gateway}"
+DEVICES_TOPIC="zigbee-gateway/v1/devices"
 JOIN_SECONDS="${JOIN_SECONDS:-30}"
 POWER_READY_SEC="${POWER_READY_SEC:-30}"
 POWER_RETRY_SEC="${POWER_RETRY_SEC:-3}"
@@ -277,7 +276,8 @@ PY
   return 1
 }
 
-extract_new_short_addr() {
+# Prints "<short_addr> <device_id>".
+extract_new_device() {
   local before_file="$1"
   local after_file="$2"
   python3 - "$before_file" "$after_file" <<'PY'
@@ -293,7 +293,7 @@ before_addrs = {device.get("short_addr") for device in before.get("devices", [])
 for device in after.get("devices", []):
     short_addr = device.get("short_addr")
     if short_addr not in before_addrs:
-        print(short_addr)
+        print(short_addr, device["device_id"])
         sys.exit(0)
 sys.exit(1)
 PY
@@ -306,11 +306,27 @@ mqtt_get_single_message() {
   mosquitto_sub "${mqtt_args[@]}" -W "${timeout_sec}" -C 1 -t "${topic}" > "${out_file}"
 }
 
+wait_for_availability() {
+  local topic="$1"
+  local expected="$2"
+  local timeout_sec="$3"
+  local out_file="$4"
+  local deadline=$((SECONDS + timeout_sec))
+  while (( SECONDS < deadline )); do
+    if mqtt_get_single_message "${topic}" 5 "${out_file}" &&
+       [[ "$(json_eval 'data.get("online")' "${out_file}")" == "${expected}" ]]; then
+      return 0
+    fi
+    sleep "${POLL_SEC}"
+  done
+  return 1
+}
+
 read_mqtt_state_power() {
-  local short_addr="$1"
+  local device_id="$1"
   local timeout_sec="$2"
   local out_file="$3"
-  local topic="${MQTT_TOPIC_ROOT}/devices/${short_addr}/state"
+  local topic="${DEVICES_TOPIC}/${device_id}/state"
 
   if ! mqtt_get_single_message "${topic}" "${timeout_sec}" "${out_file}"; then
     return 1
@@ -333,11 +349,11 @@ PY
 }
 
 publish_mqtt_power_until_state() {
-  local short_addr="$1"
+  local device_id="$1"
   local expected="$2"
   local timeout_sec="$3"
-  local topic="${MQTT_TOPIC_ROOT}/devices/${short_addr}/power/set"
-  local state_file="${tmp_dir}/mqtt_state_${short_addr}.txt"
+  local topic="${DEVICES_TOPIC}/${device_id}/power/set"
+  local state_file="${tmp_dir}/mqtt_state_${device_id}.txt"
   local payload
   local deadline=$((SECONDS + timeout_sec))
 
@@ -351,7 +367,7 @@ publish_mqtt_power_until_state() {
     mosquitto_pub "${mqtt_args[@]}" -t "${topic}" -m "${payload}" -q 1
 
     local observed=""
-    if observed="$(read_mqtt_state_power "${short_addr}" "${POWER_RETRY_SEC}" "${state_file}")" &&
+    if observed="$(read_mqtt_state_power "${device_id}" "${POWER_RETRY_SEC}" "${state_file}")" &&
        [[ "${observed}" == "${expected}" ]]; then
       return 0
     fi
@@ -413,11 +429,12 @@ if ! wait_for_device_count "${expected_join_count}" "${JOIN_SECONDS}" "${devices
   exit 1
 fi
 
-new_short_addr="$(extract_new_short_addr "${devices_before_file}" "${devices_after_join_file}")" || {
-  echo "Failed to determine newly joined device short_addr" >&2
+new_device="$(extract_new_device "${devices_before_file}" "${devices_after_join_file}")" || {
+  echo "Failed to determine the newly joined device" >&2
   exit 1
 }
-echo "Joined device short_addr=${new_short_addr}"
+read -r new_short_addr new_device_id <<< "${new_device}"
+echo "Joined device short_addr=${new_short_addr} device_id=${new_device_id}"
 
 join_window_open="$(json_eval 'data.get("join_window_open", False)' "${devices_after_join_file}")"
 if [[ "${join_window_open}" == "true" ]]; then
@@ -426,20 +443,19 @@ if [[ "${join_window_open}" == "true" ]]; then
 fi
 echo "Join window auto-close OK"
 
-availability_topic="${MQTT_TOPIC_ROOT}/devices/${new_short_addr}/availability"
-state_topic="${MQTT_TOPIC_ROOT}/devices/${new_short_addr}/state"
-telemetry_topic="${MQTT_TOPIC_ROOT}/devices/${new_short_addr}/telemetry"
+availability_topic="${DEVICES_TOPIC}/${new_device_id}/availability"
+state_topic="${DEVICES_TOPIC}/${new_device_id}/state"
+telemetry_topic="${DEVICES_TOPIC}/${new_device_id}/telemetry"
 
 availability_file="${tmp_dir}/availability.txt"
 state_file="${tmp_dir}/state.txt"
 telemetry_file="${tmp_dir}/telemetry.txt"
 
-mqtt_get_single_message "${availability_topic}" 10 "${availability_file}"
 mqtt_get_single_message "${state_topic}" 10 "${state_file}"
 mqtt_get_single_message "${telemetry_topic}" 10 "${telemetry_file}"
 
-if [[ "$(<"${availability_file}")" != "online" ]]; then
-  echo "Expected retained availability=online for joined device" >&2
+if ! wait_for_availability "${availability_topic}" true 10 "${availability_file}"; then
+  echo "Expected retained availability online=true for joined device" >&2
   exit 1
 fi
 python3 - "${state_file}" "${telemetry_file}" <<'PY'
@@ -456,7 +472,7 @@ assert "timestamp_ms" in telemetry
 PY
 echo "Retained MQTT publications OK"
 
-initial_power="$(read_mqtt_state_power "${new_short_addr}" 5 "${state_file}")"
+initial_power="$(read_mqtt_state_power "${new_device_id}" 5 "${state_file}")"
 if [[ "${initial_power}" == "true" ]]; then
   first_expected="false"
   second_expected="true"
@@ -465,14 +481,14 @@ else
   second_expected="false"
 fi
 
-if ! publish_mqtt_power_until_state "${new_short_addr}" "${first_expected}" "${POWER_READY_SEC}"; then
-  echo "Did not observe MQTT state power_on=${first_expected} for short_addr=${new_short_addr}" >&2
+if ! publish_mqtt_power_until_state "${new_device_id}" "${first_expected}" "${POWER_READY_SEC}"; then
+  echo "Did not observe MQTT state power_on=${first_expected} for device_id=${new_device_id}" >&2
   exit 1
 fi
 echo "MQTT first power transition success OK"
 
-if ! publish_mqtt_power_until_state "${new_short_addr}" "${second_expected}" "${POWER_READY_SEC}"; then
-  echo "Did not observe MQTT state power_on=${second_expected} for short_addr=${new_short_addr}" >&2
+if ! publish_mqtt_power_until_state "${new_device_id}" "${second_expected}" "${POWER_READY_SEC}"; then
+  echo "Did not observe MQTT state power_on=${second_expected} for device_id=${new_device_id}" >&2
   exit 1
 fi
 echo "MQTT second power transition success OK"
@@ -485,9 +501,8 @@ if ! wait_for_short_addr_missing "${new_short_addr}" 30 "${devices_check_file}";
   exit 1
 fi
 
-mqtt_get_single_message "${availability_topic}" 15 "${availability_file}"
-if [[ "$(<"${availability_file}")" != "offline" ]]; then
-  echo "Expected retained availability=offline after remove" >&2
+if ! wait_for_availability "${availability_topic}" false 15 "${availability_file}"; then
+  echo "Expected retained availability online=false after remove" >&2
   exit 1
 fi
 echo "MQTT offline publication after remove OK"

@@ -739,6 +739,9 @@ void ServiceRuntime::post_zigbee_device_endpoint(
         if (cluster_id == kTuyaPrivateClusterId) {
             (void)device_descriptor_store_.mark_tuya_cluster(short_addr);
         }
+        if (cluster_id == 0x0006U) {
+            (void)device_descriptor_store_.mark_on_off_cluster(short_addr);
+        }
     }
 }
 
@@ -746,7 +749,11 @@ bool ServiceRuntime::post_zigbee_interview_result(
     uint32_t correlation_id,
     uint16_t short_addr,
     ZigbeeResult result) noexcept {
-    device_setup_coordinator_.note_result(correlation_id, result);
+    // Not after a late answer: its endpoints were ignored.
+    if (device_setup_coordinator_.note_result(correlation_id, result) && result == ZigbeeResult::kSuccess &&
+        device_setup_coordinator_.all_endpoints_described()) {
+        (void)device_descriptor_store_.mark_clusters_complete(short_addr);
+    }
     if (short_addr == core::kUnknownDeviceShortAddr || short_addr == 0x0000U || result != ZigbeeResult::kSuccess) {
         return false;
     }
@@ -762,7 +769,7 @@ bool ServiceRuntime::post_zigbee_bind_result(
     uint32_t correlation_id,
     uint16_t short_addr,
     ZigbeeResult result) noexcept {
-    device_setup_coordinator_.note_result(correlation_id, result);
+    (void)device_setup_coordinator_.note_result(correlation_id, result);
     if (short_addr == core::kUnknownDeviceShortAddr || short_addr == 0x0000U || result != ZigbeeResult::kSuccess) {
         return false;
     }
@@ -778,7 +785,7 @@ bool ServiceRuntime::post_zigbee_configure_reporting_result(
     uint32_t correlation_id,
     uint16_t short_addr,
     ZigbeeResult result) noexcept {
-    device_setup_coordinator_.note_result(correlation_id, result);
+    (void)device_setup_coordinator_.note_result(correlation_id, result);
     if (short_addr == core::kUnknownDeviceShortAddr || short_addr == 0x0000U || result != ZigbeeResult::kSuccess) {
         return false;
     }
@@ -793,7 +800,7 @@ bool ServiceRuntime::post_zigbee_configure_reporting_result(
 bool ServiceRuntime::post_zigbee_read_attribute_result(
     uint32_t correlation_id,
     const ZigbeeReadAttributeResult& result) noexcept {
-    device_setup_coordinator_.note_result(correlation_id, result.result);
+    (void)device_setup_coordinator_.note_result(correlation_id, result.result);
     const bool success = result.result == ZigbeeResult::kSuccess;
 
     static constexpr uint16_t kBasicClusterId = 0x0000U;
@@ -1192,7 +1199,13 @@ bool ServiceRuntime::build_devices_api_snapshot(uint32_t now_ms, DevicesApiSnaps
 }
 
 bool ServiceRuntime::build_mqtt_bridge_snapshot(MqttBridgeSnapshot* out) const noexcept {
-    return read_model_coordinator_.build_mqtt_bridge_snapshot(out);
+    if (!read_model_coordinator_.build_mqtt_bridge_snapshot(out)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < out->device_count && i < out->devices.size(); ++i) {
+        out->devices[i].switch_support = device_descriptor_store_.switch_support(out->devices[i].short_addr);
+    }
+    return true;
 }
 
 bool ServiceRuntime::build_matter_bridge_snapshot(MatterBridgeSnapshot* out) const noexcept {
@@ -1628,6 +1641,10 @@ void ServiceRuntime::apply_managers(const core::CoreEvent& event) noexcept {
             const uint16_t old_short_addr =
                 known == devices.end() ? core::kUnknownDeviceShortAddr : known->short_addr;
             registry_->release_snapshot(&before);
+            if (old_short_addr != event.device_short_addr) {
+                // What is known there is about the device that had this address before.
+                (void)device_descriptor_store_.remove(event.device_short_addr);
+            }
             const core::DeviceId present_owner = resolve_device_id_for_short_addr(old_short_addr);
             const bool taken_over = present_owner.valid() && !(present_owner == event.device_id);
             if (old_short_addr != event.device_short_addr && old_short_addr != core::kUnknownDeviceShortAddr &&

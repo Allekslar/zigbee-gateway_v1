@@ -95,6 +95,7 @@ Published, retained, QoS 1:
 - `zigbee-gateway/v1/devices/<device_id>/state`
 - `zigbee-gateway/v1/devices/<device_id>/telemetry`
 - `zigbee-gateway/v1/devices/<device_id>/availability`
+- `zigbee-gateway/v1/gateway/state`
 
 Subscribed:
 
@@ -111,14 +112,22 @@ Home Assistant MQTT Discovery:
 
 - Discovery prefix: `homeassistant`
 - Discovery payloads are published by `components/mqtt_bridge/mqtt_discovery.cpp`
+- The device name is the name given on the page, or `Zigbee device <last 6 digits>`. A new name is announced within a second or two,
+  for an offline device when it is heard again.
+- An entity is available when the gateway and the device are both online (`availability_mode: all`).
 - Retained discovery entities are generated per online device for:
-  - power switch
+  - power switch, once the device is known to have the on/off cluster (`0x0006`). A device known not to have it gets an empty
+    message instead, which removes a switch that older firmware announced.
   - temperature sensor (if available)
   - occupancy binary sensor (if available)
   - contact binary sensor (if available)
   - battery sensor (if available)
 
-Every published payload has `schema_version` (`1`), `gateway_id`, `device_id` and `revision`, and in addition:
+The gateway state has `schema_version` (`1`), `gateway_id` and `online`. `true` is published after every connect. `false` is the last
+will: the broker publishes it when the connection breaks, after a power loss within about one and a half times
+`CONFIG_ZGW_MQTT_KEEPALIVE_SEC`. The gateway sends it itself before it closes the connection on purpose, for example for an update.
+
+Every other published payload has `schema_version` (`1`), `gateway_id`, `device_id` and `revision`, and in addition:
 
 - state: `observed_at_ms`, `power_on` (`boolean`)
 - availability: `observed_at_ms`, `online` (`boolean`)
@@ -139,7 +148,8 @@ Device sync publish behavior:
 - `MqttBridge::sync_snapshot(...)` publishes only relevant deltas.
 - New online device: publishes `availability` with `online: true` + `state` + `telemetry`.
 - Snapshot field change: publishes only changed topic (`state` or `telemetry`).
-- Device removed/offline: publishes `availability` with `online: false`.
+- Device removed/offline: publishes `availability` with `online: false`. After a restart this includes the saved devices that have not
+  been heard yet. The entities of a removed device stay in Home Assistant as unavailable until they are deleted there.
 - Publications can be drained via `MqttBridge::drain_publications(...)`.
 
 MQTT config command ingress:

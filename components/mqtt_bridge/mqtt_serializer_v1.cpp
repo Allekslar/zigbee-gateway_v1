@@ -268,7 +268,11 @@ bool serialize_v1_sensor_payload(
 }
 
 bool serialize_v1_gateway_state_payload(
-    const char* gateway_id_hex, char* out, const std::size_t out_size, std::size_t* out_len) noexcept {
+    const char* gateway_id_hex,
+    const bool online,
+    char* out,
+    const std::size_t out_size,
+    std::size_t* out_len) noexcept {
     if (out == nullptr || out_size == 0U) {
         if (out_len != nullptr) {
             *out_len = 0U;
@@ -283,8 +287,12 @@ bool serialize_v1_gateway_state_payload(
         return false;
     }
 
-    const int written =
-        std::snprintf(out, out_size, "{\"schema_version\":1,\"gateway_id\":\"%s\"}", gateway_id_hex);
+    const int written = std::snprintf(
+        out,
+        out_size,
+        "{\"schema_version\":1,\"gateway_id\":\"%s\",\"online\":%s}",
+        gateway_id_hex,
+        online ? "true" : "false");
     if (written <= 0 || static_cast<std::size_t>(written) >= out_size) {
         out[0] = '\0';
         if (out_len != nullptr) {

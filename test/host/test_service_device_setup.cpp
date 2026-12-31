@@ -329,6 +329,52 @@ void part_of_an_interview_is_used() {
     (void)gateway.request(HAL_ZIGBEE_TEST_REQUEST_INTERVIEW);  // for the rest
 }
 
+service::DeviceSwitchSupport switch_support(const Gateway& gateway) {
+    service::MqttBridgeSnapshot snapshot{};
+    assert(gateway.runtime.build_mqtt_bridge_snapshot(&snapshot));
+    for (std::size_t i = 0; i < snapshot.device_count; ++i) {
+        if (snapshot.devices[i].short_addr == kDevice) {
+            return snapshot.devices[i].switch_support;
+        }
+    }
+    assert(false);
+    return service::DeviceSwitchSupport::kUnknown;
+}
+
+// Only a complete interview proves that a device has no switch.
+void switch_is_ruled_out_only_by_a_complete_interview() {
+    using Support = service::DeviceSwitchSupport;
+    const uint16_t temperature = 0x0402U;
+    const uint16_t on_off = 0x0006U;
+    for (const bool complete : {false, true}) {
+        Gateway gateway;
+        gateway.join();
+        gateway.step(Setup::kStartDelayMs);
+        const auto sent = gateway.request(HAL_ZIGBEE_TEST_REQUEST_INTERVIEW);
+        hal_zigbee_notify_device_endpoint(sent.correlation_id, kDevice, 1U, &temperature, 1U);
+        if (!complete) {
+            hal_zigbee_notify_device_endpoint(sent.correlation_id, kDevice, 2U, nullptr, 0U);
+        }
+        assert(switch_support(gateway) == Support::kUnknown);
+        hal_zigbee_notify_interview_result(sent.correlation_id, kDevice, HAL_ZIGBEE_RESULT_SUCCESS);
+        gateway.step(10U);
+        assert(switch_support(gateway) == (complete ? Support::kNo : Support::kUnknown));
+    }
+
+    // Another device gets the address of a lamp: nothing is known about it.
+    Gateway gateway;
+    gateway.join();
+    gateway.step(Setup::kStartDelayMs);
+    gateway.interview(&on_off, 1U);
+    assert(switch_support(gateway) == Support::kYes);
+    gateway.step(service::DeviceManager::kJoinDedupWindowMs + 1U);
+    std::array<uint8_t, HAL_ZIGBEE_IEEE_ADDR_LEN> other = kIeee;
+    other[7] = 0x77U;
+    hal_zigbee_simulate_device_joined_with_identity(kDevice, other.data());
+    gateway.step(1U);
+    assert(switch_support(gateway) == Support::kUnknown);
+}
+
 // Tuya models with ordinary On/Off must not get Tuya commands.
 void tuya_switch(bool has_tuya_cluster, bool can_send) {
     Gateway gateway;
@@ -555,6 +601,7 @@ int main() {
     silence_is_not_a_refusal();
     refusing_device_is_left_alone();
     part_of_an_interview_is_used();
+    switch_is_ruled_out_only_by_a_complete_interview();
     silence_has_an_end();
     refused_interview_has_an_end();
     new_device_gets_its_turn();

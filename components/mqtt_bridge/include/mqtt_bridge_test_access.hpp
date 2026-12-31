@@ -38,6 +38,9 @@ public:
     static void command_power(MqttBridge& bridge, const uint16_t short_addr, const bool on) noexcept {
         bridge.sync_device_state(short_addr, on);
     }
+    static void publish_gateway_online(MqttBridge& bridge) noexcept { bridge.publish_gateway_online(); }
+    static const char* last_topic(const MqttBridge& bridge) noexcept { return bridge.host_last_topic_; }
+    static const char* last_payload(const MqttBridge& bridge) noexcept { return bridge.host_last_payload_; }
     static void publish_discovery(MqttBridge& bridge) noexcept { bridge.publish_homeassistant_discovery(); }
 
     // Test-only seam: sync_snapshot()/sync_device_state() gate v1

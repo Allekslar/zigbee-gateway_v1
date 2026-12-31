@@ -22,6 +22,7 @@
 #define HAL_MQTT_CLIENT_ID_MAX_LEN 64U
 #define HAL_MQTT_USERNAME_MAX_LEN 64U
 #define HAL_MQTT_PASSWORD_MAX_LEN 64U
+#define HAL_MQTT_WILL_TOPIC_MAX_LEN 64U
 
 typedef struct {
     hal_mqtt_callbacks_t callbacks;
@@ -42,6 +43,8 @@ typedef struct {
     char client_id[HAL_MQTT_CLIENT_ID_MAX_LEN];
     char username[HAL_MQTT_USERNAME_MAX_LEN];
     char password[HAL_MQTT_PASSWORD_MAX_LEN];
+    char will_topic[HAL_MQTT_WILL_TOPIC_MAX_LEN];
+    char will_payload[HAL_MQTT_WILL_PAYLOAD_MAX_LEN];
 } hal_mqtt_state_t;
 
 static hal_mqtt_state_t g_hal_mqtt = {0};
@@ -92,6 +95,12 @@ static hal_mqtt_status_t hal_mqtt_create_client_from_state(void) {
     }
     if (g_hal_mqtt.password[0] != '\0') {
         client_config.credentials.authentication.password = g_hal_mqtt.password;
+    }
+    if (g_hal_mqtt.will_topic[0] != '\0') {
+        client_config.session.last_will.topic = g_hal_mqtt.will_topic;
+        client_config.session.last_will.msg = g_hal_mqtt.will_payload;
+        client_config.session.last_will.qos = 1;
+        client_config.session.last_will.retain = 1;
     }
     client_config.session.keepalive = g_hal_mqtt.keepalive_sec;
     client_config.network.timeout_ms = g_hal_mqtt.network_timeout_ms;
@@ -191,7 +200,10 @@ static hal_mqtt_status_t hal_mqtt_apply_config(const hal_mqtt_config_t* config) 
     if (!hal_mqtt_copy_config_string(g_hal_mqtt.broker_uri, sizeof(g_hal_mqtt.broker_uri), config->broker_uri) ||
         !hal_mqtt_copy_config_string(g_hal_mqtt.client_id, sizeof(g_hal_mqtt.client_id), config->client_id) ||
         !hal_mqtt_copy_config_string(g_hal_mqtt.username, sizeof(g_hal_mqtt.username), config->username) ||
-        !hal_mqtt_copy_config_string(g_hal_mqtt.password, sizeof(g_hal_mqtt.password), config->password)) {
+        !hal_mqtt_copy_config_string(g_hal_mqtt.password, sizeof(g_hal_mqtt.password), config->password) ||
+        !hal_mqtt_copy_config_string(g_hal_mqtt.will_topic, sizeof(g_hal_mqtt.will_topic), config->will_topic) ||
+        !hal_mqtt_copy_config_string(
+            g_hal_mqtt.will_payload, sizeof(g_hal_mqtt.will_payload), config->will_payload)) {
         return HAL_MQTT_STATUS_INVALID_ARG;
     }
 
@@ -380,6 +392,10 @@ hal_mqtt_status_t hal_mqtt_start(void) {
 // itself cannot be "stopped", so stop is deliberately not a precondition.
 static hal_mqtt_status_t hal_mqtt_destroy_client_locked(void) {
     if (g_hal_mqtt.client != NULL) {
+        // A broker drops the will of a client that says goodbye. QoS 0: sent at once.
+        if (g_hal_mqtt.connected && g_hal_mqtt.will_topic[0] != '\0') {
+            (void)esp_mqtt_client_publish(g_hal_mqtt.client, g_hal_mqtt.will_topic, g_hal_mqtt.will_payload, 0, 0, 1);
+        }
         if (esp_mqtt_client_destroy(g_hal_mqtt.client) != ESP_OK) {
             return HAL_MQTT_STATUS_FAILED;
         }

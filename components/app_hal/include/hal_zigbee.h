@@ -81,6 +81,7 @@ typedef struct {
     void (*on_command_result)(void* context, uint32_t correlation_id, hal_zigbee_result_t result);
     // Once for each endpoint found by an interview, before on_interview_result.
     // server_clusters may be unaligned and is valid only during the callback.
+    // NULL: the device has this endpoint, but its clusters could not be read.
     void (*on_device_endpoint)(
         void* context,
         uint32_t correlation_id,

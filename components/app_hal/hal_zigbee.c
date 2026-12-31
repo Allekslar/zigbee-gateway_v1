@@ -1535,6 +1535,8 @@ static void interview_simple_desc_cb(
                  (unsigned)s_interview.short_addr, (unsigned)zdo_status);
         // The other endpoints are still of use.
         s_interview.timed_out = s_interview.timed_out || zdo_status == ESP_ZB_ZDP_STATUS_TIMEOUT;
+        hal_zigbee_notify_device_endpoint(
+            s_interview.correlation_id, s_interview.short_addr, s_interview.endpoints[s_interview.index], NULL, 0U);
     } else {
         ++s_interview.described;
         hal_zigbee_notify_device_endpoint(
@@ -1581,10 +1583,16 @@ static void interview_active_ep_cb(
     s_interview.index = 0U;
     s_interview.described = 0U;
     s_interview.timed_out = false;
-    for (uint8_t i = 0; i < ep_count && s_interview.count < kInterviewMaxEndpoints; ++i) {
-        if (ep_id_list[i] >= 1U && ep_id_list[i] <= 240U) {  // 242 is Green Power
-            s_interview.endpoints[s_interview.count++] = ep_id_list[i];
+    for (uint8_t i = 0; i < ep_count; ++i) {
+        if (ep_id_list[i] < 1U || ep_id_list[i] > 240U) {  // 242 is Green Power
+            continue;
         }
+        if (s_interview.count == kInterviewMaxEndpoints) {
+            hal_zigbee_notify_device_endpoint(
+                s_interview.correlation_id, s_interview.short_addr, ep_id_list[i], NULL, 0U);
+            break;
+        }
+        s_interview.endpoints[s_interview.count++] = ep_id_list[i];
     }
     interview_next_endpoint();
 }

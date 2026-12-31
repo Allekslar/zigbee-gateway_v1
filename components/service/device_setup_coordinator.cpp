@@ -93,6 +93,7 @@ void DeviceSetupCoordinator::expect(uint32_t correlation_id) noexcept {
     answer_ = Answer::kNone;
     if (correlation_id != 0U && phase_ == Phase::kInterview) {
         plan_size_ = 0U;
+        endpoint_missing_ = false;
     }
 }
 
@@ -104,8 +105,11 @@ DeviceSetupCoordinator::Answer DeviceSetupCoordinator::take_answer() noexcept {
 bool DeviceSetupCoordinator::note_endpoint(
     uint32_t correlation_id, uint8_t endpoint, const uint16_t* server_clusters, uint8_t count) noexcept {
     RuntimeLockGuard guard(lock_);
-    if (correlation_id == 0U || correlation_id != expected_ || answer_ != Answer::kNone ||
-        server_clusters == nullptr) {
+    if (correlation_id == 0U || correlation_id != expected_ || answer_ != Answer::kNone) {
+        return false;
+    }
+    if (server_clusters == nullptr) {
+        endpoint_missing_ = true;
         return false;
     }
     for (uint8_t i = 0; i < count; ++i) {
@@ -121,13 +125,20 @@ bool DeviceSetupCoordinator::note_endpoint(
     return true;
 }
 
-void DeviceSetupCoordinator::note_result(uint32_t correlation_id, ZigbeeResult result) noexcept {
+bool DeviceSetupCoordinator::all_endpoints_described() noexcept {
     RuntimeLockGuard guard(lock_);
-    if (correlation_id != 0U && correlation_id == expected_ && answer_ == Answer::kNone) {
-        answer_ = result == ZigbeeResult::kSuccess   ? Answer::kSuccess
-                  : result == ZigbeeResult::kTimeout ? Answer::kSilence
-                                                     : Answer::kRefusal;
+    return !endpoint_missing_;
+}
+
+bool DeviceSetupCoordinator::note_result(uint32_t correlation_id, ZigbeeResult result) noexcept {
+    RuntimeLockGuard guard(lock_);
+    if (correlation_id == 0U || correlation_id != expected_ || answer_ != Answer::kNone) {
+        return false;
     }
+    answer_ = result == ZigbeeResult::kSuccess   ? Answer::kSuccess
+              : result == ZigbeeResult::kTimeout ? Answer::kSilence
+                                                 : Answer::kRefusal;
+    return true;
 }
 
 void DeviceSetupCoordinator::note_heard(uint16_t short_addr) noexcept {
@@ -384,7 +395,7 @@ void DeviceSetupCoordinator::tick(ServiceRuntime& runtime, uint32_t now_ms) noex
     waiting_ = true;
     sent_ms_ = now_ms;
     if (!send(runtime, correlation_id)) {
-        note_result(correlation_id, ZigbeeResult::kTimeout);
+        (void)note_result(correlation_id, ZigbeeResult::kTimeout);
     }
 }
 

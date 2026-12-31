@@ -410,6 +410,7 @@ struct MqttBridgeDeviceSnapshot {
     std::array<char, core::DeviceId::kHexLength + 1U> device_id_hex{};
     bool online{false};
     bool power_on{false};
+    DeviceSwitchSupport switch_support{DeviceSwitchSupport::kUnknown};
     bool has_temperature{false};
     int16_t temperature_centi_c{0};
     DeviceOccupancyState occupancy_state{DeviceOccupancyState::kUnknown};
@@ -428,6 +429,8 @@ struct MqttBridgeDeviceSnapshot {
     uint32_t last_report_at_ms{0};
 };
 
+// Holds the offline devices with a known identity too, so that a restarted
+// gateway can say that they are away.
 struct MqttBridgeSnapshot {
     uint32_t revision{0};
     uint16_t device_count{0};

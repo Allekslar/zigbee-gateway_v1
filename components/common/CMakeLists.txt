@@ -4,7 +4,7 @@
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/ProjectCompileOptions.cmake")
 
 idf_component_register(
-    SRCS "utils.cpp" "crc32c.cpp" "gateway_id.cpp" "base32.cpp" "utf8.cpp"
+    SRCS "utils.cpp" "crc32c.cpp" "gateway_id.cpp" "base32.cpp" "utf8.cpp" "json_text.cpp"
     INCLUDE_DIRS "include"
 )
 

@@ -69,8 +69,7 @@ idf.py -C test/target -B build-target-tests build
 ```
 
 The `run_gateway_*` scripts do not sign in, so they work only with a **development build**. A production build answers them
-with `401`. `run_gateway_mqtt_hil_smoke.sh` still uses the old topics with a short address and fails until it is moved to the
-[present ones](../architecture/INTERFACES.md#mqtt-topic-contract).
+with `401`.
 
 Gateway Zigbee HIL smoke:
 

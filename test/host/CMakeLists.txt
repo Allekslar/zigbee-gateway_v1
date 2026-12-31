@@ -30,6 +30,7 @@ set(SERVICE_SOURCES
     ../../components/common/crc32c.cpp
     ../../components/common/gateway_id.cpp
     ../../components/common/utf8.cpp
+    ../../components/common/json_text.cpp
     ../../components/common/base32.cpp
     ../../components/service/application_command_mapper.cpp
     ../../components/service/bridge_snapshot_builder.cpp
@@ -643,10 +644,22 @@ target_include_directories(test_mqtt_serializer_v1 PRIVATE
 zg_apply_component_compile_policy(test_mqtt_serializer_v1)
 add_test(NAME test_mqtt_serializer_v1 COMMAND test_mqtt_serializer_v1)
 
+add_executable(test_json_text
+    test_json_text.cpp
+    ../../components/common/json_text.cpp
+    ../../components/common/utf8.cpp
+)
+target_include_directories(test_json_text PRIVATE
+    ../../components/common/include
+)
+zg_apply_component_compile_policy(test_json_text)
+add_test(NAME test_json_text COMMAND test_json_text)
+
 add_executable(test_mqtt_discovery
     test_mqtt_discovery.cpp
+    ../../components/common/json_text.cpp
+    ../../components/common/utf8.cpp
     ../../components/mqtt_bridge/mqtt_discovery.cpp
-    ../../components/mqtt_bridge/mqtt_topics.cpp
     ../../components/mqtt_bridge/mqtt_topics_v1.cpp
 )
 target_include_directories(test_mqtt_discovery PRIVATE
@@ -718,6 +731,7 @@ target_include_directories(test_mqtt_runtime_feed PRIVATE
     ../../components/app_hal/include
     ../../components/common/include
 )
+target_compile_definitions(test_mqtt_runtime_feed PRIVATE MQTT_BRIDGE_TEST_HOOKS=1)
 target_link_libraries(test_mqtt_runtime_feed PRIVATE service_host)
 zg_apply_component_compile_policy(test_mqtt_runtime_feed)
 add_test(NAME test_mqtt_runtime_feed COMMAND test_mqtt_runtime_feed)

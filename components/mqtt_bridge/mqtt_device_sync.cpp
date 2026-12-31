@@ -188,6 +188,30 @@ bool build_legacy_tombstone_publication(
 
 }  // namespace
 
+void MqttBridge::add_pending_offline(
+    const char* device_id_hex, const service::MqttBridgeSnapshot& snapshot) noexcept {
+    if (pending_offline_count_ == service::kServiceMaxDevices) {
+        // Only a removed device can give way: a saved one would come back at once.
+        const auto saved = [&snapshot](const PendingOffline& entry) {
+            return find_device_by_device_id_hex(snapshot.devices.data(), snapshot.device_count, entry.device_id_hex) !=
+                   nullptr;
+        };
+        PendingOffline* const end = pending_offline_ + pending_offline_count_;
+        PendingOffline* removed = std::find_if(
+            pending_offline_, end, [&saved](const PendingOffline& entry) { return entry.queued && !saved(entry); });
+        if (removed == end) {
+            removed = std::find_if_not(pending_offline_, end, saved);
+        }
+        if (removed == end) {
+            return;
+        }
+        *removed = pending_offline_[--pending_offline_count_];
+    }
+    PendingOffline& entry = pending_offline_[pending_offline_count_++];
+    entry = PendingOffline{};
+    std::snprintf(entry.device_id_hex, sizeof(entry.device_id_hex), "%s", device_id_hex);
+}
+
 std::size_t MqttBridge::sync_snapshot(const service::MqttBridgeSnapshot& snapshot) noexcept {
     if (!started_) {
         return 0U;
@@ -217,12 +241,13 @@ std::size_t MqttBridge::sync_snapshot(const service::MqttBridgeSnapshot& snapsho
     const bool first_sync = !cache_initialized_;
     const bool legacy_sweep = first_sync || legacy_sweep_incomplete_;
     bool new_device_deferred = false;
+    bool deferred = false;
     ensure_gateway_id_hex();
 
     uint16_t next_count = 0;
     const auto keep = [&](const service::MqttBridgeDeviceSnapshot& device,
                           const bool needs_publish,
-                          const DiscoveryWork discovery) noexcept {
+                          const DiscoveryEntry& discovery) noexcept {
         sync_discovery_scratch_[next_count] = discovery;
         sync_devices_scratch_[next_count] = device;
         sync_needs_publish_scratch_[next_count] = needs_publish;
@@ -243,9 +268,9 @@ std::size_t MqttBridge::sync_snapshot(const service::MqttBridgeSnapshot& snapsho
 
         const std::size_t cached_index = previous != nullptr ? static_cast<std::size_t>(previous - cached_devices_) : 0U;
         const bool full = previous == nullptr || cached_needs_publish_[cached_index];
-        DiscoveryWork discovery = previous != nullptr ? cached_discovery_[cached_index] : DiscoveryWork::kNone;
-        if (publishable && discovery == DiscoveryWork::kNone && (full || discovery_schema_changed(*previous, current))) {
-            discovery = DiscoveryWork::kPublish;
+        DiscoveryEntry discovery = previous != nullptr ? cached_discovery_[cached_index] : DiscoveryEntry{};
+        if (publishable && discovery.work == DiscoveryWork::kNone && (full || discovery_schema_changed(*previous, current))) {
+            discovery.work = DiscoveryWork::kPublish;
         }
 
         const std::size_t staged_before = staged;
@@ -255,7 +280,7 @@ std::size_t MqttBridge::sync_snapshot(const service::MqttBridgeSnapshot& snapsho
         // Devices without an identity cannot be told apart between passes, so
         // they are swept on the first pass only.
         if (legacy_sweep && previous == nullptr && (first_sync || publishable)) {
-            discovery = DiscoveryWork::kPublishAndSweepLegacy;
+            discovery.work = DiscoveryWork::kPublishAndSweepLegacy;
             if (build_legacy_tombstone_publication(&topic_device_state, current.short_addr, &publication)) {
                 enqueue_publication(publication);
             }
@@ -287,6 +312,7 @@ std::size_t MqttBridge::sync_snapshot(const service::MqttBridgeSnapshot& snapsho
             continue;
         }
         staged = staged_before;
+        deferred = true;
         if (previous != nullptr) {
             keep(*previous, cached_needs_publish_[cached_index], discovery);
         } else {
@@ -308,13 +334,18 @@ std::size_t MqttBridge::sync_snapshot(const service::MqttBridgeSnapshot& snapsho
                 }
             }
             if (!listed) {
-                if (pending_offline_count_ == service::kServiceMaxDevices) {
-                    pending_offline_[0] = pending_offline_[--pending_offline_count_];
-                }
-                PendingOffline& entry = pending_offline_[pending_offline_count_++];
-                entry = PendingOffline{};
-                std::snprintf(entry.device_id_hex, sizeof(entry.device_id_hex), "%s", id);
+                add_pending_offline(id, snapshot);
             }
+        }
+    }
+    // Saved devices that have been away since before start(): the broker may
+    // still hold an "online" from an earlier run.
+    for (std::size_t i = 0; i < snapshot.device_count && i < snapshot.devices.size(); ++i) {
+        const char* id = snapshot.devices[i].device_id_hex.data();
+        const auto same = [id](const PendingOffline& entry) { return std::strcmp(entry.device_id_hex, id) == 0; };
+        if (!is_active_device(snapshot.devices[i]) && id[0] != '\0' &&
+            std::none_of(pending_offline_, pending_offline_ + pending_offline_count_, same)) {
+            add_pending_offline(id, snapshot);
         }
     }
     for (uint16_t i = 0; gateway_id_hex_ready_ && i < pending_offline_count_;) {
@@ -329,6 +360,7 @@ std::size_t MqttBridge::sync_snapshot(const service::MqttBridgeSnapshot& snapsho
             device_overflowed = false;
             enqueue_publication(availability);
             entry.queued = !device_overflowed;
+            deferred = deferred || device_overflowed;
         }
         ++i;
     }
@@ -339,6 +371,7 @@ std::size_t MqttBridge::sync_snapshot(const service::MqttBridgeSnapshot& snapsho
     cached_device_count_ = next_count;
     cache_initialized_ = true;
     legacy_sweep_incomplete_ = legacy_sweep && new_device_deferred;
+    synced_since_connect_ = synced_since_connect_ || !deferred;
     pending_publication_count_ = staged;
     return staged;
 }

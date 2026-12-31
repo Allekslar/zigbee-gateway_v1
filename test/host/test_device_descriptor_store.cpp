@@ -40,6 +40,18 @@ int main() {
     assert(store.find(0x1234U, &entry));
     assert(entry.has_tuya_cluster && entry.status == service::DeviceDescriptorStatus::kResolved);
 
+    /* Whether it can be switched is unknown until all clusters were read. */
+    using service::DeviceSwitchSupport;
+    assert(store.switch_support(0x1234U) == DeviceSwitchSupport::kUnknown);
+    assert(store.mark_clusters_complete(0x1234U));
+    assert(store.switch_support(0x1234U) == DeviceSwitchSupport::kNo);
+    assert(store.mark_on_off_cluster(0x1234U));
+    assert(store.mark_clusters_complete(0x1234U));
+    assert(store.switch_support(0x1234U) == DeviceSwitchSupport::kYes);
+    assert(!store.mark_clusters_complete(0x4321U));
+    assert(store.switch_support(0x4321U) == DeviceSwitchSupport::kUnknown);
+    assert(store.switch_support(service::kUnknownShortAddr) == DeviceSwitchSupport::kUnknown);
+
     /* Mark failed overrides resolved status. */
     assert(store.mark_failed(0x1234U));
     assert(store.find(0x1234U, &entry));

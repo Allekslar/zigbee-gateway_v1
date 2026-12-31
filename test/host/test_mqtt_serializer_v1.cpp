@@ -89,12 +89,12 @@ int main() {
     assert(!serialize_v1_sensor_payload(kGatewayIdHex, kDeviceIdHex, 1U, snapshot, nullptr, sizeof(payload), &len));
 
     // --- Gateway state payload (no device_id) ---
-    assert(serialize_v1_gateway_state_payload(kGatewayIdHex, payload, sizeof(payload), &len));
-    assert(std::strcmp(payload, "{\"schema_version\":1,\"gateway_id\":\"0012347788aa\"}") == 0);
+    assert(serialize_v1_gateway_state_payload(kGatewayIdHex, true, payload, sizeof(payload), &len));
+    assert(std::strcmp(payload, "{\"schema_version\":1,\"gateway_id\":\"0012347788aa\",\"online\":true}") == 0);
 
-    assert(!serialize_v1_gateway_state_payload("bad", payload, sizeof(payload), &len));
-    assert(!serialize_v1_gateway_state_payload(nullptr, payload, sizeof(payload), &len));
-    assert(!serialize_v1_gateway_state_payload(kGatewayIdHex, nullptr, sizeof(payload), &len));
+    assert(!serialize_v1_gateway_state_payload("bad", true, payload, sizeof(payload), &len));
+    assert(!serialize_v1_gateway_state_payload(nullptr, true, payload, sizeof(payload), &len));
+    assert(!serialize_v1_gateway_state_payload(kGatewayIdHex, true, nullptr, sizeof(payload), &len));
 
     return 0;
 }

@@ -48,7 +48,8 @@ bool BridgeSnapshotBuilder::build_mqtt_snapshot(MqttBridgeSnapshot* out) const n
 
     for (std::size_t i = 0; i < snapshot.state->devices.size() && out->device_count < kServiceMaxDevices; ++i) {
         const core::CoreDeviceRecord& device = snapshot.state->devices[i];
-        if (device.short_addr == core::kUnknownDeviceShortAddr || !device.online) {
+        const bool active = device.short_addr != core::kUnknownDeviceShortAddr && device.online;
+        if (!active && !device.device_id.valid()) {
             continue;
         }
 
