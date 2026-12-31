@@ -99,8 +99,13 @@ private:
     void apply_power_overrides(service::MqttBridgeSnapshot* snapshot) noexcept;
     bool publish_message(const MqttPublishedMessage& message) noexcept;
     // Worker task only, without state_lock_ held. Publishes the devices marked in
-    // cached_discovery_; stops at the first failure and continues next time.
+    // cached_discovery_ and those with a new name; stops at the first failure and
+    // continues next time.
     void publish_homeassistant_discovery() noexcept;
+    bool publish_discovery_message(const HomeAssistantDiscoveryMessage& message) noexcept;
+    // Worker task only. Once after every connect, when the devices are up to
+    // date: the broker holds the last will, or what an earlier session left.
+    void publish_gateway_online() noexcept;
     void sync_device_state(uint16_t short_addr, bool on) noexcept;
     uint32_t next_command_correlation_id() noexcept;
     // Formats the canonical FD-17 gateway_id into gateway_id_hex_ once
@@ -138,20 +143,29 @@ private:
     bool cached_needs_publish_[service::kServiceMaxDevices]{};
     bool sync_needs_publish_scratch_[service::kServiceMaxDevices]{};
     enum class DiscoveryWork : uint8_t { kNone, kPublish, kPublishAndSweepLegacy };
-    DiscoveryWork cached_discovery_[service::kServiceMaxDevices]{};
-    DiscoveryWork sync_discovery_scratch_[service::kServiceMaxDevices]{};
-    // Devices removed since start(). Their offline message is repeated after
+    struct DiscoveryEntry {
+        DiscoveryWork work{DiscoveryWork::kNone};
+        uint32_t name_hash{0};  // of the name announced last
+    };
+    DiscoveryEntry cached_discovery_[service::kServiceMaxDevices]{};
+    DiscoveryEntry sync_discovery_scratch_[service::kServiceMaxDevices]{};
+    // Devices that are offline or were removed since start(). Their offline message is repeated after
     // every reconnect: a message the client accepted may still be lost with the
     // connection, and nothing else would correct the retained "online".
     struct PendingOffline {
         char device_id_hex[kV1DeviceIdHexLength + 1U]{};
         bool queued{false};
     };
+    // For a device that is not listed yet. Without room it is left out.
+    void add_pending_offline(
+        const char* device_id_hex, const service::MqttBridgeSnapshot& snapshot) noexcept;
     PendingOffline pending_offline_[service::kServiceMaxDevices]{};
     uint16_t pending_offline_count_{0};
     // The once-per-boot legacy tombstone sweep still has devices left.
     bool legacy_sweep_incomplete_{false};
     bool cache_initialized_{false};
+    // Everything the devices had to say since the last connect is in the queue.
+    bool synced_since_connect_{false};
     // Lifecycle-scoped, NOT permanently reserved .bss. At
     // the original 192 entries x sizeof(MqttPublishedMessage) (452)
     // this queue is ~85KB -- as a plain member array it made the whole
@@ -175,7 +189,8 @@ private:
     std::atomic<bool> transport_enabled_{false};
     std::atomic<bool> command_topics_subscribed_{false};
     MqttConnectBreaker breaker_{};  // guarded by state_lock_
-    HomeAssistantDiscoveryMessage discovery_messages_scratch_[kMaxDiscoveryMessagesPerDevice]{};
+    HomeAssistantDiscoveryMessage discovery_message_scratch_{};
+    std::atomic<bool> gateway_online_due_{false};
     PendingPowerOverride power_overrides_[service::kServiceMaxDevices]{};
     mutable service::RuntimeLock state_lock_{};
     char gateway_id_hex_[kV1GatewayIdHexLength + 1U]{};
@@ -187,6 +202,9 @@ private:
     // Host builds have no transport; tests make it fail and count its use.
     bool host_publish_ok_{true};
     uint32_t host_publish_count_{0};
+    char host_last_topic_[kDiscoveryTopicMaxLen]{};
+    char host_last_payload_[kDiscoveryPayloadMaxLen]{};
+    bool host_publish(const char* topic, const char* payload) noexcept;
 #endif
 };
 

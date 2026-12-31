@@ -257,6 +257,89 @@ void test_replaced_device_goes_offline_at_capacity() {
     bridge.stop();
 }
 
+// A restarted gateway says that its saved but silent devices are away, once per
+// connection, also when every slot is taken.
+void test_saved_offline_devices_are_reported() {
+    static mqtt_bridge::MqttBridge bridge;
+    assert(bridge.start());
+    MqttBridgeTestAccess::set_gateway_id_hex_for_test(bridge, "0012347788aa");
+    service::MqttBridgeSnapshot snapshot = full_house();
+    for (auto& device : snapshot.devices) {
+        device.online = false;
+        device.short_addr = service::kUnknownShortAddr;
+    }
+    assert_each_once(settle(bridge, snapshot), service::kServiceMaxDevices);
+    MqttBridgeTestAccess::handle_transport_disconnected(bridge);
+    MqttBridgeTestAccess::handle_transport_connected(bridge);
+    assert_each_once(settle(bridge, snapshot), service::kServiceMaxDevices);
+
+    // Another device takes the place of a removed one and is away as well.
+    std::snprintf(
+        snapshot.devices[5].device_id_hex.data(), snapshot.devices[5].device_id_hex.size(), "00124b00000000ff");
+    assert_each_once(settle(bridge, snapshot), 1U);
+
+    // One comes back.
+    snapshot.devices[0].online = true;
+    snapshot.devices[0].short_addr = 0x1000U;
+    (void)bridge.sync_snapshot(snapshot);
+    assert(count_containing(bridge, "00124b0000000000/availability", "\"online\":true") == 1U);
+    snapshot.devices[0].online = false;
+    (void)bridge.sync_snapshot(snapshot);
+    assert(count_containing(bridge, "00124b0000000000/availability", "\"online\":false") == 1U);
+    bridge.stop();
+}
+
+void test_gateway_reports_itself_online_after_connecting() {
+    static mqtt_bridge::MqttBridge bridge;
+    assert(bridge.start());
+    MqttBridgeTestAccess::set_gateway_id_hex_for_test(bridge, "0012347788aa");
+    service::MqttBridgeSnapshot snapshot = full_house();
+    snapshot.device_count = 1;
+    MqttBridgeTestAccess::handle_transport_connected(bridge);
+
+    // Devices first: until then the broker holds what the last session left.
+    (void)bridge.sync_snapshot(snapshot);
+    MqttBridgeTestAccess::publish_gateway_online(bridge);
+    assert(MqttBridgeTestAccess::publish_count(bridge) == 0U);
+    (void)bridge.publish_pending_publications();
+
+    const uint32_t before = MqttBridgeTestAccess::publish_count(bridge);
+    MqttBridgeTestAccess::set_publish_ok(bridge, false);
+    MqttBridgeTestAccess::publish_gateway_online(bridge);
+    MqttBridgeTestAccess::set_publish_ok(bridge, true);
+    for (int pass = 0; pass < 3; ++pass) {
+        MqttBridgeTestAccess::publish_gateway_online(bridge);
+        assert(MqttBridgeTestAccess::publish_count(bridge) == before + 1U);
+    }
+    assert(std::strcmp(MqttBridgeTestAccess::last_topic(bridge), "zigbee-gateway/v1/gateway/state") == 0);
+    assert(std::strstr(MqttBridgeTestAccess::last_payload(bridge), "\"online\":true") != nullptr);
+
+    MqttBridgeTestAccess::handle_transport_disconnected(bridge);
+    MqttBridgeTestAccess::handle_transport_connected(bridge);
+    MqttBridgeTestAccess::publish_gateway_online(bridge);
+    assert(MqttBridgeTestAccess::publish_count(bridge) == before + 1U);  // not before the devices
+    (void)bridge.sync_snapshot(snapshot);
+    (void)bridge.publish_pending_publications();
+    MqttBridgeTestAccess::publish_gateway_online(bridge);
+    assert(std::strcmp(MqttBridgeTestAccess::last_topic(bridge), "zigbee-gateway/v1/gateway/state") == 0);
+
+    // More devices than fit into one pass.
+    snapshot = full_house();
+    MqttBridgeTestAccess::handle_transport_disconnected(bridge);
+    MqttBridgeTestAccess::handle_transport_connected(bridge);
+    uint32_t passes = 0U;
+    do {
+        ++passes;
+        (void)bridge.sync_snapshot(snapshot);
+        (void)bridge.publish_pending_publications();
+        MqttBridgeTestAccess::publish_gateway_online(bridge);
+        assert(passes < 30U);
+    } while (std::strcmp(MqttBridgeTestAccess::last_topic(bridge), "zigbee-gateway/v1/gateway/state") != 0);
+    assert(passes == service::kServiceMaxDevices * 3U / mqtt_bridge::kMaxMqttPublicationsPerSync);
+    assert(bridge.sync_snapshot(snapshot) == 0U);  // nothing was left
+    bridge.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -266,5 +349,7 @@ int main() {
     test_failed_publish_is_retried();
     test_power_command_before_sync_is_published();
     test_replaced_device_goes_offline_at_capacity();
+    test_saved_offline_devices_are_reported();
+    test_gateway_reports_itself_online_after_connecting();
     return 0;
 }

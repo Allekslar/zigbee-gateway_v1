@@ -9,7 +9,9 @@
 #include "core_registry.hpp"
 #include "device_id.hpp"
 #include "effect_executor.hpp"
+#include "hal_zigbee_test.h"
 #include "mqtt_bridge.hpp"
+#include "mqtt_bridge_test_access.hpp"
 #include "service_runtime.hpp"
 
 namespace {
@@ -33,9 +35,76 @@ const mqtt_bridge::MqttPublishedMessage* find_topic(
     return nullptr;
 }
 
+// Name and switch reach Home Assistant from the runtime.
+void test_discovery_follows_the_runtime() {
+    using Access = mqtt_bridge::MqttBridgeTestAccess;
+    constexpr const char* kId = "00124b0001aa2201";
+    core::CoreRegistry registry;
+    service::EffectExecutor effect_executor;
+    service::ServiceRuntime runtime(registry, effect_executor);
+    assert(runtime.initialize_hal_adapter());
+    mqtt_bridge::MqttBridge bridge;
+    bridge.attach_runtime(&runtime);
+    assert(bridge.start());
+
+    const auto pass = [&]() {
+        const uint32_t before = Access::publish_count(bridge);
+        (void)bridge.sync_runtime_snapshot();
+        return Access::publish_count(bridge) - before;
+    };
+    const auto interview = [&](const uint16_t cluster, const uint32_t now_ms) {
+        hal_zigbee_test_request_t sent{};
+        (void)runtime.tick(now_ms);
+        (void)hal_zigbee_test_last_request(&sent);
+        assert(sent.kind == HAL_ZIGBEE_TEST_REQUEST_INTERVIEW);
+        hal_zigbee_notify_device_endpoint(sent.correlation_id, 0x2201U, 1U, &cluster, 1U);
+        hal_zigbee_notify_interview_result(sent.correlation_id, 0x2201U, HAL_ZIGBEE_RESULT_SUCCESS);
+        (void)runtime.process_pending();
+    };
+    const uint8_t ieee[HAL_ZIGBEE_IEEE_ADDR_LEN] = {0x00, 0x12, 0x4b, 0x00, 0x01, 0xaa, 0x22, 0x01};
+    hal_zigbee_simulate_device_joined_with_identity(0x2201U, ieee);
+    (void)runtime.process_pending();
+    (void)runtime.tick(1000U);
+
+    // Nothing is known about it yet: only the five old entities are cleared.
+    assert(pass() == 5U);
+    assert(pass() == 0U);
+
+    // A sensor: a switch from older firmware goes away.
+    interview(0x0402U, 1000U + service::DeviceSetupCoordinator::kStartDelayMs);
+    assert(pass() == 1U);
+    assert(std::strstr(Access::last_topic(bridge), "homeassistant/switch/") != nullptr);
+    assert(Access::last_payload(bridge)[0] == '\0');
+    assert(pass() == 0U);
+
+    // It joins again and turns out to be a lamp.
+    hal_zigbee_simulate_device_left(0x2201U);
+    (void)runtime.process_pending();
+    (void)pass();
+    hal_zigbee_simulate_device_joined_with_identity(0x2201U, ieee);
+    (void)runtime.process_pending();
+    (void)runtime.tick(100000U);
+    assert(pass() == 0U);
+    interview(0x0006U, 100000U + service::DeviceSetupCoordinator::kStartDelayMs);
+    assert(pass() == 1U);
+    assert(std::strstr(Access::last_payload(bridge), "\"name\":\"Zigbee device aa2201\"") != nullptr);
+
+    // A new name is announced without any other change, once.
+    assert(runtime.set_device_name(kId, "Лампа") == service::DeviceNameResult::kSaved);
+    Access::set_publish_ok(bridge, false);
+    assert(pass() == 0U);
+    Access::set_publish_ok(bridge, true);
+    assert(pass() == 1U);
+    assert(std::strstr(Access::last_payload(bridge), "\"name\":\"Лампа\"") != nullptr);
+    assert(pass() == 0U);
+    bridge.stop();
+}
+
 }  // namespace
 
 int main() {
+    test_discovery_follows_the_runtime();
+
     core::CoreRegistry registry;
     service::EffectExecutor effect_executor;
     service::ServiceRuntime runtime(registry, effect_executor);

@@ -84,6 +84,14 @@ uint32_t monotonic_now_ms() noexcept {
     return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
 }
 
+uint32_t name_hash(const char* name) noexcept {  // FNV-1a
+    uint32_t hash = 2166136261U;
+    for (; *name != '\0'; ++name) {
+        hash = (hash ^ static_cast<unsigned char>(*name)) * 16777619U;
+    }
+    return hash;
+}
+
 }  // namespace
 
 bool MqttBridge::ensure_publication_queue() noexcept {
@@ -475,6 +483,8 @@ void MqttBridge::handle_transport_connected() noexcept {
     for (bool& needs_publish : cached_needs_publish_) {
         needs_publish = true;
     }
+    synced_since_connect_ = false;
+    gateway_online_due_.store(true, std::memory_order_release);
     set_runtime_status(true, true, MqttConnectionError::kNone);
     transport_enabled_.store(true, std::memory_order_release);
     publish_runtime_status();
@@ -627,36 +637,36 @@ bool MqttBridge::publish_message(const MqttPublishedMessage& message) noexcept {
 #ifdef ESP_PLATFORM
     return hal_mqtt_publish(message.topic, message.payload, message.retain, kMqttQosAtLeastOnce) == HAL_MQTT_STATUS_OK;
 #else
-    (void)message;
-    host_publish_count_ += host_publish_ok_ ? 1U : 0U;
-    return host_publish_ok_;
+    return host_publish(message.topic, message.payload);
+#endif
+}
+
+bool MqttBridge::publish_discovery_message(const HomeAssistantDiscoveryMessage& message) noexcept {
+    if (!transport_enabled_.load(std::memory_order_acquire)) {
+        return false;
+    }
+#ifdef ESP_PLATFORM
+    return hal_mqtt_publish(message.topic, message.payload, true, kMqttQosAtLeastOnce) == HAL_MQTT_STATUS_OK;
+#else
+    return host_publish(message.topic, message.payload);
 #endif
 }
 
 void MqttBridge::publish_homeassistant_discovery() noexcept {
-    const auto publish_all = [this](const std::size_t count) noexcept {
-        for (std::size_t i = 0; i < count; ++i) {
-            const HomeAssistantDiscoveryMessage& message = discovery_messages_scratch_[i];
-            if (!transport_enabled_.load(std::memory_order_acquire)) {
-                return false;
-            }
-#ifdef ESP_PLATFORM
-            if (hal_mqtt_publish(message.topic, message.payload, true, kMqttQosAtLeastOnce) != HAL_MQTT_STATUS_OK) {
-                return false;
-            }
-#else
-            (void)message;
-            if (!host_publish_ok_) {
-                return false;
-            }
-            ++host_publish_count_;
-#endif
-        }
-        return true;
-    };
-
+    HomeAssistantDiscoveryMessage& message = discovery_message_scratch_;
     for (uint16_t i = 0; i < cached_device_count_; ++i) {
-        if (cached_discovery_[i] == DiscoveryWork::kNone) {
+        DiscoveryEntry& entry = cached_discovery_[i];
+        const char* id = cached_devices_[i].device_id_hex.data();
+        const bool announced = id[0] != '\0' && gateway_id_hex_ready_;
+        char name[service::kDeviceNameMaxBytes + 1U]{};
+        if (announced && runtime_ != nullptr && !runtime_->get_device_name(id, name, sizeof(name))) {
+            name[0] = '\0';
+        }
+        const uint32_t hash = name_hash(name);
+        if (entry.work == DiscoveryWork::kNone && announced && hash != entry.name_hash) {
+            entry.work = DiscoveryWork::kPublish;
+        }
+        if (entry.work == DiscoveryWork::kNone) {
             continue;
         }
         service::MqttBridgeDeviceSnapshot device{};
@@ -667,19 +677,55 @@ void MqttBridge::publish_homeassistant_discovery() noexcept {
         }
         // Old short-address entities are deleted before the DeviceId-based ones
         // are announced (plan S4 MQTT #14/#17).
-        if (cached_discovery_[i] == DiscoveryWork::kPublishAndSweepLegacy &&
-            !publish_all(build_legacy_homeassistant_discovery_tombstones(
-                device.short_addr, discovery_messages_scratch_, kMaxDiscoveryMessagesPerDevice))) {
-            return;
+        if (entry.work == DiscoveryWork::kPublishAndSweepLegacy) {
+            for (std::size_t entity = 0; entity < kDiscoveryEntityCount; ++entity) {
+                if (build_legacy_homeassistant_discovery_tombstone(device.short_addr, entity, &message) &&
+                    !publish_discovery_message(message)) {
+                    return;
+                }
+            }
         }
-        if (device.device_id_hex[0] != '\0' && gateway_id_hex_ready_ &&
-            !publish_all(build_homeassistant_discovery_messages(
-                gateway_id_hex_, device, discovery_messages_scratch_, kMaxDiscoveryMessagesPerDevice))) {
-            return;
+        for (std::size_t entity = 0; announced && entity < kDiscoveryEntityCount; ++entity) {
+            if (build_homeassistant_discovery_message(gateway_id_hex_, device, name, entity, &message) &&
+                !publish_discovery_message(message)) {
+                return;
+            }
         }
-        cached_discovery_[i] = DiscoveryWork::kNone;
+        entry.work = DiscoveryWork::kNone;
+        entry.name_hash = hash;
     }
 }
+
+void MqttBridge::publish_gateway_online() noexcept {
+    {
+        service::RuntimeLockGuard guard(state_lock_);
+        if (!synced_since_connect_ || pending_publication_count_ != 0U || !gateway_id_hex_ready_) {
+            return;
+        }
+    }
+    if (!gateway_online_due_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    MqttPublishedMessage message{};
+    message.retain = true;
+    std::snprintf(message.topic, sizeof(message.topic), "%s", topic_v1_gateway_state());
+    if (!serialize_v1_gateway_state_payload(gateway_id_hex_, true, message.payload, sizeof(message.payload), nullptr) ||
+        !publish_message(message)) {
+        gateway_online_due_.store(true, std::memory_order_release);
+    }
+}
+
+#ifndef ESP_PLATFORM
+bool MqttBridge::host_publish(const char* topic, const char* payload) noexcept {
+    if (!host_publish_ok_) {
+        return false;
+    }
+    ++host_publish_count_;
+    std::snprintf(host_last_topic_, sizeof(host_last_topic_), "%s", topic);
+    std::snprintf(host_last_payload_, sizeof(host_last_payload_), "%s", payload);
+    return true;
+}
+#endif
 
 uint32_t MqttBridge::next_command_correlation_id() noexcept {
     const uint32_t next = next_correlation_id_.fetch_add(1U, std::memory_order_relaxed);
@@ -744,6 +790,7 @@ void MqttBridge::run_loop() noexcept {
         (void)publish_pending_publications();
         (void)sync_runtime_snapshot();
         (void)publish_pending_publications();
+        publish_gateway_online();
         vTaskDelay(kMqttBridgeTaskPeriodTicks);
     }
     task_handle_ = nullptr;
@@ -789,7 +836,13 @@ bool MqttBridge::start_transport() noexcept {
     callbacks.on_disconnected = &MqttBridge::on_transport_disconnected;
     callbacks.on_message = &MqttBridge::on_transport_message;
 
-    const hal_mqtt_config_t transport_config = build_transport_config();
+    hal_mqtt_config_t transport_config = build_transport_config();
+    char will[HAL_MQTT_WILL_PAYLOAD_MAX_LEN]{};
+    if (gateway_id_hex_ready_ &&
+        serialize_v1_gateway_state_payload(gateway_id_hex_, false, will, sizeof(will), nullptr)) {
+        transport_config.will_topic = topic_v1_gateway_state();
+        transport_config.will_payload = will;
+    }
     const hal_mqtt_status_t init_status = hal_mqtt_init(&transport_config);
     if (init_status == HAL_MQTT_STATUS_DISABLED) {
         ESP_LOGW(kTag, "MQTT transport disabled in Kconfig; bridge will run without broker transport");

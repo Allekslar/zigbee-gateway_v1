@@ -27,6 +27,7 @@ struct DeviceDescriptorEntry {
     uint16_t short_addr{kUnknownShortAddr};
     DeviceDescriptorStatus status{DeviceDescriptorStatus::kUnknown};
     bool has_tuya_cluster{false};
+    DeviceSwitchSupport switch_support{DeviceSwitchSupport::kUnknown};
     std::array<char, kDeviceDescriptorManufacturerMaxLen> manufacturer{};
     std::array<char, kDeviceDescriptorModelMaxLen> model{};
 };
@@ -40,6 +41,11 @@ public:
     bool store_model(uint16_t short_addr, const char* value, std::size_t len) noexcept;
     // The device takes Tuya data point commands (cluster 0xEF00).
     bool mark_tuya_cluster(uint16_t short_addr) noexcept;
+    // The device can be switched on and off (cluster 0x0006).
+    bool mark_on_off_cluster(uint16_t short_addr) noexcept;
+    // All its clusters are known: without the mark above it cannot be switched.
+    bool mark_clusters_complete(uint16_t short_addr) noexcept;
+    DeviceSwitchSupport switch_support(uint16_t short_addr) const noexcept;
     bool mark_failed(uint16_t short_addr) noexcept;
 
     bool find(uint16_t short_addr, DeviceDescriptorEntry* out) const noexcept;

@@ -271,6 +271,24 @@ identifiers/topics/`availability_template`, the four rejection paths (no
 `short_addr`), and `build_legacy_homeassistant_discovery_tombstones()`'s
 5-tombstone output plus its own capacity/unknown-`short_addr` edge cases.
 
+### 3.8 Names, switches and availability in Home Assistant (issue #95)
+
+This replaces parts of Section 3.7:
+
+- One table in `mqtt_discovery.cpp` describes the five entities and `build_homeassistant_discovery_message()` builds one message at a
+  time, so one buffer is enough.
+- The device carries the name given on the page. The bridge asks for it on every pass and compares a hash with the name announced
+  last, so names need no room in the snapshots.
+- A switch is announced only for devices with the on/off cluster. `DeviceDescriptorStore` learns this from the interview, which runs
+  after every start. Until then, or if an endpoint could not be
+  read, nothing is said about the switch, and what the broker holds stays valid. Readings are no substitute: a
+  plug that measures temperature and is off looks like a sensor.
+- `zigbee-gateway/v1/gateway/state` is now published and serves as the last will. Entities need both it and the device to be online.
+- The snapshot for MQTT includes offline devices with a known identity, so that a restarted gateway corrects an old `online: true`.
+
+The topic of the gateway state has no gateway id, and all gateways use the same client id by default. Two gateways therefore cannot
+share a broker yet.
+
 ## 4. What is explicitly deferred
 
 ### 4.1 Command-result publishing

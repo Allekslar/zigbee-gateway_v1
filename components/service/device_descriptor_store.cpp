@@ -79,6 +79,34 @@ bool DeviceDescriptorStore::mark_tuya_cluster(uint16_t short_addr) noexcept {
     return true;
 }
 
+bool DeviceDescriptorStore::mark_on_off_cluster(uint16_t short_addr) noexcept {
+    RuntimeLockGuard guard(lock_);
+    DeviceDescriptorEntry* entry = find_or_allocate(short_addr);
+    if (entry == nullptr) {
+        return false;
+    }
+    entry->switch_support = DeviceSwitchSupport::kYes;
+    return true;
+}
+
+bool DeviceDescriptorStore::mark_clusters_complete(uint16_t short_addr) noexcept {
+    RuntimeLockGuard guard(lock_);
+    DeviceDescriptorEntry* entry = find_mutable(short_addr);
+    if (entry == nullptr) {
+        return false;
+    }
+    if (entry->switch_support == DeviceSwitchSupport::kUnknown) {
+        entry->switch_support = DeviceSwitchSupport::kNo;
+    }
+    return true;
+}
+
+DeviceSwitchSupport DeviceDescriptorStore::switch_support(uint16_t short_addr) const noexcept {
+    DeviceDescriptorEntry entry{};
+    return short_addr != kUnknownShortAddr && find(short_addr, &entry) ? entry.switch_support
+                                                                       : DeviceSwitchSupport::kUnknown;
+}
+
 bool DeviceDescriptorStore::find(uint16_t short_addr, DeviceDescriptorEntry* out) const noexcept {
     if (out == nullptr) {
         return false;

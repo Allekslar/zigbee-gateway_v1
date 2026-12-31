@@ -35,7 +35,9 @@ Known limits:
 - Matter: the internal bridge is ready, but the Matter stack is not connected, so the gateway cannot be added to a Matter app.
 - Wi-Fi and Zigbee share one radio. A report may arrive a few seconds late while the network is busy.
 - Memory is tight. Keep only one or two pages open during an update.
-- Names given on the page are not passed on to Home Assistant yet.
+- After a power loss of the gateway, Home Assistant shows its devices as unavailable only after about three minutes.
+- A device removed on the page stays in Home Assistant as unavailable until you delete it there.
+- Only one gateway can use the same MQTT broker.
 - Production build: a forgotten administrator password cannot be recovered; see [ADMIN_ENROLLMENT.md](docs/security/ADMIN_ENROLLMENT.md).
 
 ## Requirements
@@ -69,6 +71,9 @@ If `idf.py flash` does not find the port, check the device name (`/dev/ttyACM*` 
 
 Set the broker address, user name and password with `idf.py menuconfig` (options `ZGW_MQTT_*`), then build and flash again. The
 default address is `mqtt://homeassistant.local:1883`. Do not commit an `sdkconfig` file: it holds the password.
+
+In Home Assistant add the **MQTT** integration with the same broker. The devices then appear by themselves, with the names you gave
+them on the page.
 
 ### Production build
 

@@ -42,8 +42,10 @@ public:
     // Any task. Answers to anything but the present request are ignored.
     bool note_endpoint(
         uint32_t correlation_id, uint8_t endpoint, const uint16_t* server_clusters, uint8_t count) noexcept;
+    // Whether the interview that has just succeeded described every endpoint.
+    bool all_endpoints_described() noexcept;
     // kTimeout: no answer, or the request could not be sent.
-    void note_result(uint32_t correlation_id, ZigbeeResult result) noexcept;
+    bool note_result(uint32_t correlation_id, ZigbeeResult result) noexcept;
     // A battery device can be asked right after it was heard.
     void note_heard(uint16_t short_addr) noexcept;
 
@@ -100,6 +102,7 @@ private:
     // Written by note_endpoint() while an interview is expected, read after it.
     std::array<PlanItem, kMaxPlanItems> plan_{};
     std::size_t plan_size_{0};
+    bool endpoint_missing_{false};
 };
 
 }  // namespace service

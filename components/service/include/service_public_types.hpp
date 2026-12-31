@@ -40,6 +40,14 @@ enum class DeviceOccupancyState : uint8_t {
     kOccupied = 2,
 };
 
+// Whether a device can be switched on and off. Unknown until its clusters have
+// been read, which happens anew after every start of the gateway.
+enum class DeviceSwitchSupport : uint8_t {
+    kUnknown = 0,
+    kNo = 1,
+    kYes = 2,
+};
+
 enum class DeviceContactState : uint8_t {
     kUnknown = 0,
     kClosed = 1,

@@ -30,6 +30,7 @@ set(SERVICE_SOURCES
     ../../components/common/crc32c.cpp
     ../../components/common/gateway_id.cpp
     ../../components/common/utf8.cpp
+    ../../components/common/json_text.cpp
     ../../components/service/application_command_mapper.cpp
     ../../components/service/bridge_snapshot_builder.cpp
     ../../components/service/command_manager.cpp
