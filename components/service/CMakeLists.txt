@@ -33,6 +33,7 @@ idf_component_register(
         "state_persistence_coordinator.cpp"
         "persisted_device_state.cpp"
         "persisted_state_store.cpp"
+        "power_report_guard.cpp"
         "zigbee_lifecycle_coordinator.cpp"
         "device_descriptor_store.cpp"
         "device_name_store.cpp"

@@ -59,6 +59,9 @@ be learned is asked for ever.
 - A device that always listens (mains power) is asked whether it is there when it was not heard for a minute. After 4
   questions without an answer it gets `online: false`: within 2 minutes after it lost power (longer in a large network when many devices lose it at once), sooner after a command to it
   failed. Its state, name and settings are kept. It is online again as soon as it is heard or answers the search described under `/api/devices`.
+- An on/off report carries no time and may arrive after the device has obeyed a newer command. If it contradicts a command
+  confirmed, or an answer given, less than 10 seconds ago, the gateway reads the state from the device and shows the answer. Without an answer
+  to 2 questions, 5 seconds each, it shows what was reported.
 - A battery device sleeps and is not judged by its silence: only `stale` tells about it. The same holds for a device that
   never told whether it always listens.
 - Temperature, occupancy, battery and signal readings are saved to flash at most 10 minutes later; switch and contact
