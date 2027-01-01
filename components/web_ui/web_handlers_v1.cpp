@@ -269,18 +269,21 @@ esp_err_t config_get_handler_v1(httpd_req_t* req) {
         return send_api_v1_error(req, ApiV1ErrorCode::kCapabilityUnavailable);
     }
 
-    char response[256]{};
+    char response[352]{};
     const int written = std::snprintf(
         response,
         sizeof(response),
         "{\"schema_version\":%u,\"revision\":%" PRIu32 ",\"last_command_status\":%u,"
-        "\"command_timeout_ms\":%" PRIu32 ",\"max_command_retries\":%u,\"autoconnect_failures\":%" PRIu32 "}",
+        "\"command_timeout_ms\":%" PRIu32 ",\"max_command_retries\":%u,\"autoconnect_failures\":%" PRIu32
+        ",\"zigbee_channel\":%u,\"zigbee_channel_chosen\":%u}",
         static_cast<unsigned>(kApiV1SchemaVersion),
         snapshot.revision,
         static_cast<unsigned>(snapshot.last_command_status),
         snapshot.command_timeout_ms,
         static_cast<unsigned>(snapshot.max_command_retries),
-        snapshot.autoconnect_failures);
+        snapshot.autoconnect_failures,
+        static_cast<unsigned>(snapshot.zigbee_channel),
+        static_cast<unsigned>(snapshot.zigbee_channel_chosen));
     if (written <= 0 || written >= static_cast<int>(sizeof(response))) {
         return ESP_FAIL;
     }
@@ -576,7 +579,16 @@ esp_err_t config_patch_handler_v1(httpd_req_t* req) {
         request.set_max_retries = true;
         request.max_retries = static_cast<uint8_t>(max_retries_raw);
     }
-    if (!request.set_timeout_ms && !request.set_max_retries) {
+    uint32_t channel = 0U;
+    if (find_json_u32_field(body, "zigbee_channel", &channel)) {
+        if (channel < service::ConfigManager::kMinZigbeeChannel || channel > service::ConfigManager::kMaxZigbeeChannel) {
+            return send_api_v1_error(req, ApiV1ErrorCode::kInvalidRequest);
+        }
+        request.set_zigbee_channel = true;
+        request.zigbee_channel = static_cast<uint8_t>(channel);
+    }
+
+    if (!request.set_timeout_ms && !request.set_max_retries && !request.set_zigbee_channel) {
         return send_api_v1_error(req, ApiV1ErrorCode::kInvalidRequest);
     }
 

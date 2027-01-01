@@ -122,6 +122,26 @@ int main() {
     assert(snapshot.command_timeout_ms == 7000U);
     assert(snapshot.max_command_retries == 4U);
 
+    for (const char* body : {"{\"zigbee_channel\":10}", "{\"zigbee_channel\":27}", "{\"zigbee_channel\":281}"}) {
+        clear_http_capture();
+        g_request_body = body;
+        req.content_len = static_cast<int>(g_request_body.size());
+        assert(web_ui::config_post_handler(&req) == ESP_OK);
+        assert(g_last_status == "400 Bad Request");
+        assert(g_last_response.find("\"error\":\"invalid_zigbee_channel\"") != std::string::npos);
+    }
+
+    clear_http_capture();
+    g_request_body = "{\"zigbee_channel\":25}";
+    req.content_len = static_cast<int>(g_request_body.size());
+    assert(web_ui::config_post_handler(&req) == ESP_OK);
+    assert(g_last_status.empty());
+    runtime.process_pending();
+    clear_http_capture();
+    assert(web_ui::config_get_handler(&req) == ESP_OK);
+    assert(g_last_response.find("\"zigbee_channel\":0,\"zigbee_channel_chosen\":25") != std::string::npos);
+    assert(runtime.config_snapshot().command_timeout_ms == 7000U);
+
     // config_reporting_post_handler now resolves short_addr -> DeviceId
     // (FD-01) before writing; register the mapping the fixture below relies
     // on (0x2201 == 8705).

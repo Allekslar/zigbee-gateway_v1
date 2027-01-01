@@ -111,6 +111,10 @@ void ReadModelCoordinator::rebuild_config_snapshot() noexcept {
     config_api_snapshot_.autoconnect_failures.store(
         config_publish_input_.autoconnect_failures,
         std::memory_order_relaxed);
+    config_api_snapshot_.zigbee_channel.store(config_publish_input_.zigbee_channel, std::memory_order_relaxed);
+    config_api_snapshot_.zigbee_channel_chosen.store(
+        config_publish_input_.zigbee_channel_chosen,
+        std::memory_order_relaxed);
     config_api_snapshot_.seq.store(start_seq + 2U, std::memory_order_release);
 }
 
@@ -204,6 +208,10 @@ bool ReadModelCoordinator::build_config_api_snapshot(ConfigApiSnapshot* out) con
         snapshot.max_command_retries = static_cast<uint8_t>(
             config_api_snapshot_.max_command_retries.load(std::memory_order_relaxed));
         snapshot.autoconnect_failures = config_api_snapshot_.autoconnect_failures.load(std::memory_order_relaxed);
+        snapshot.zigbee_channel = static_cast<uint8_t>(
+            config_api_snapshot_.zigbee_channel.load(std::memory_order_relaxed));
+        snapshot.zigbee_channel_chosen = static_cast<uint8_t>(
+            config_api_snapshot_.zigbee_channel_chosen.load(std::memory_order_relaxed));
 
         const uint32_t end_seq = config_api_snapshot_.seq.load(std::memory_order_acquire);
         if (start_seq == end_seq) {

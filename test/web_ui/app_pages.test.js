@@ -41,7 +41,7 @@ async function open(t, options = {}) {
     { devices: home(), join: 0, calls: [], bodies: {}, down: false, loggedIn: true, status: {}, results: {},
       network: { connected: true, revision: 3, mqtt: { enabled: false, connected: false } },
       ota: { stage: "idle", current_version: "1.2.0", target_version: "", last_error: "ok" },
-      config: { revision: 5, last_command_status: 1, command_timeout_ms: 5000, max_command_retries: 2, autoconnect_failures: 0 } },
+      config: { revision: 5, last_command_status: 1, command_timeout_ms: 5000, max_command_retries: 2, autoconnect_failures: 0, zigbee_channel: 13, zigbee_channel_chosen: 0 } },
     options.gateway
   );
   const dom = new JSDOM(HTML, { url: (options.origin || ORIGIN) + "/" + (options.hash || ""), runScripts: "outside-only", pretendToBeVisual: true });
@@ -403,6 +403,47 @@ test("settings: a save, a refused value, and no overwriting while typing", async
   page.submit("config-form");
   await page.until(() => page.$("config-note").textContent === "Saved.", "saved");
   assert.deepStrictEqual(page.gateway.bodies["/api/config"], { command_timeout_ms: 7000, max_command_retries: 2 });
+});
+
+test("settings: no channel can be sent before the settings are known", async (t) => {
+  const page = await open(t, { hash: "#settings", gateway: { rawUrl: "/api/config" } });
+  await page.settle();
+  assert.strictEqual(page.$("channel-submit").disabled, true);
+  page.submit("channel-form");
+  await page.settle();
+  assert.strictEqual(page.gateway.bodies["/api/config"], undefined);
+  page.gateway.rawUrl = "";
+  for (let i = 0; i < 3; i += 1) {
+    page.poll();
+    await page.settle();
+  }
+  assert.strictEqual(page.$("channel-submit").disabled, false);
+  assert.strictEqual(page.$("channel-select").value, "13");
+});
+
+test("settings: the Zigbee channel is changed and the move is shown", async (t) => {
+  const page = await open(t, { hash: "#settings" });
+  await page.settle();
+  const select = page.$("channel-select");
+  assert.strictEqual(select.value, "13");
+  assert.strictEqual(select.options.length, 16);
+  assert.match(page.$("channel-now").textContent, /on channel 13 now/);
+  page.submit("channel-form");
+  assert.match(page.$("channel-note").textContent, /already chosen/);
+  assert.strictEqual(page.gateway.bodies["/api/config"], undefined);
+
+  select.value = "25";
+  select.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+  page.poll();
+  await page.settle();
+  assert.strictEqual(select.value, "25", "a poll does not undo the choice");
+  page.submit("channel-form");
+  await page.until(() => /from channel 13 to 25/.test(page.$("channel-now").textContent), "moving");
+  assert.deepStrictEqual(page.gateway.bodies["/api/config"], { zigbee_channel: 25 });
+
+  Object.assign(page.gateway.config, { zigbee_channel: 25, zigbee_channel_chosen: 25 });
+  page.poll();
+  await page.until(() => /on channel 25 now/.test(page.$("channel-now").textContent), "moved");
 });
 
 test("updates: a wrong file, then an update with a lost answer on the way", async (t) => {

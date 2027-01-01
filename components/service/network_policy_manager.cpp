@@ -75,6 +75,14 @@ bool NetworkPolicyManager::request_join_window_open(
 
     join_window_explicit_expected_ = true;
 
+    if (requested_channel_ != 0U) {
+        // A device joining on the old channel would be lost: open after the move.
+        // Shown as open meanwhile, so that nobody takes the search for finished.
+        pending_join_window_seconds_ = duration_seconds;
+        runtime.set_join_window_cache(true, duration_seconds);
+        return true;
+    }
+
     const hal_zigbee_status_t open_err = hal_zigbee_open_network(duration_seconds);
     if (open_err == HAL_ZIGBEE_STATUS_OK) {
         pending_join_window_seconds_ = 0U;
@@ -153,7 +161,7 @@ void NetworkPolicyManager::process_zigbee_join_window_policy(ServiceRuntime& run
         }
     }
 
-    if (pending_join_window_seconds_ > 0U && hal_zigbee_is_network_formed()) {
+    if (pending_join_window_seconds_ > 0U && hal_zigbee_is_network_formed() && requested_channel_ == 0U) {
         const uint16_t duration_seconds = pending_join_window_seconds_;
         const hal_zigbee_status_t open_err = hal_zigbee_open_network(duration_seconds);
         if (open_err == HAL_ZIGBEE_STATUS_OK) {
@@ -164,6 +172,11 @@ void NetworkPolicyManager::process_zigbee_join_window_policy(ServiceRuntime& run
         } else {
             zigbee_next_formation_retry_ms_ = now_ms + kZigbeeFormationRetryMs;
         }
+    }
+
+    if (pending_join_window_seconds_ > 0U && requested_channel_ != 0U) {
+        runtime.set_join_window_cache(true, pending_join_window_seconds_);
+        return;
     }
 
     bool join_open = false;
@@ -194,6 +207,36 @@ void NetworkPolicyManager::process_zigbee_join_window_policy(ServiceRuntime& run
     }
 
     zigbee_join_window_was_open_ = true;
+}
+
+void NetworkPolicyManager::process_zigbee_channel(ServiceRuntime& runtime, uint32_t now_ms) noexcept {
+    const uint8_t current = runtime.zigbee_started() ? hal_zigbee_get_channel() : 0U;
+    runtime.set_zigbee_channel_cache(current);
+
+    // One change at a time. A choice made meanwhile is applied after it.
+    if (requested_channel_ != 0U && current != requested_channel_ &&
+        !is_deadline_reached(now_ms, channel_change_retry_ms_)) {
+        return;
+    }
+    requested_channel_ = 0U;
+
+    const uint8_t chosen = runtime.config_manager_.zigbee_channel();
+    if (current == 0U || chosen == 0U || current == chosen) {
+        return;
+    }
+    if (pending_join_window_seconds_ > 0U) {
+        return;  // the window waited for a move that failed: it comes first now
+    }
+
+    bool join_open = false;
+    uint16_t seconds_left = 0U;
+    if (hal_zigbee_get_join_window_status(&join_open, &seconds_left) == HAL_ZIGBEE_STATUS_OK && join_open) {
+        return;  // a device that is just joining would be lost
+    }
+    if (hal_zigbee_change_channel(chosen) == HAL_ZIGBEE_STATUS_OK) {
+        requested_channel_ = chosen;
+        channel_change_retry_ms_ = now_ms + kChannelChangeRetryMs;
+    }
 }
 
 void NetworkPolicyManager::on_zigbee_started(ServiceRuntime& runtime, uint32_t now_ms) noexcept {

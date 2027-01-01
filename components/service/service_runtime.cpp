@@ -336,7 +336,14 @@ void ServiceRuntime::reload_config_bootstrap_state() noexcept {
     (void)config_manager_.load();
     config_timeout_ms_cache_.store(config_manager_.command_timeout_ms(), std::memory_order_relaxed);
     config_max_retries_cache_.store(config_manager_.max_command_retries(), std::memory_order_relaxed);
+    config_zigbee_channel_cache_.store(config_manager_.zigbee_channel(), std::memory_order_relaxed);
     notify_read_models_from_config_cache();
+}
+
+void ServiceRuntime::set_zigbee_channel_cache(uint8_t channel) noexcept {
+    if (zigbee_channel_cache_.exchange(channel, std::memory_order_relaxed) != channel) {
+        notify_read_models_from_config_cache();
+    }
 }
 
 void ServiceRuntime::set_join_window_cache(bool open, uint16_t seconds_left) noexcept {
@@ -515,13 +522,7 @@ core::CoreError ServiceRuntime::handle_command_result(const core::CoreCommandRes
 }
 
 bool ServiceRuntime::post_config_write(const ConfigWriteRequest& request) noexcept {
-    return persistence_manager_.post_config_write(
-        *this,
-        request.request_id,
-        request.set_timeout_ms,
-        request.timeout_ms,
-        request.set_max_retries,
-        request.max_retries);
+    return persistence_manager_.post_config_write(*this, request);
 }
 
 bool ServiceRuntime::post_reporting_profile_write(const ConfigManager::ReportingProfile& profile) noexcept {
@@ -1242,6 +1243,8 @@ void ServiceRuntime::notify_read_models_from_config_cache() noexcept {
     input.command_timeout_ms = config_timeout_ms_cache_.load(std::memory_order_relaxed);
     input.max_command_retries = static_cast<uint8_t>(config_max_retries_cache_.load(std::memory_order_relaxed));
     input.autoconnect_failures = stats_.autoconnect_failures.load(std::memory_order_relaxed);
+    input.zigbee_channel = zigbee_channel_cache_.load(std::memory_order_relaxed);
+    input.zigbee_channel_chosen = config_zigbee_channel_cache_.load(std::memory_order_relaxed);
     read_model_coordinator_.on_config_changed(input);
 }
 

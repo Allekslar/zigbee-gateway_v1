@@ -67,6 +67,21 @@ be learned is asked for ever.
   the device repeats it, and is occasionally lost. Wi-Fi modem sleep is on to leave Zigbee time to listen.
 - Contact sensors (IAS Zone) are not enrolled yet, and commands go to endpoint 1 only.
 
+## Zigbee channel
+
+`GET /api/config` tells `zigbee_channel` (in use now, `0` while there is no network) and `zigbee_channel_chosen` (`0`:
+nobody chose one). `POST /api/config` with `{"zigbee_channel":11..26}` chooses it. The same fields are in `/api/v1/config`.
+
+- Without a choice an existing network stays where it is, and a new one starts on channel 13.
+- The gateway tells the devices to move, moves itself 3 seconds later, and tries again every 30 seconds until it is on the
+  chosen channel. It waits while the join window is open. A window
+  requested during a move opens after it; until then it is already reported as open, with its full time left.
+- After a restart the Zigbee stack may come back on the old channel. The gateway compares it with the choice and moves again.
+- A device that did not hear the request looks for the network by itself, if it can. Otherwise it has to be joined again.
+- A device that did move can still be lost at its next restart: some search only the channels they were joined with. Seen
+  with an ESP Zigbee end device whose channel mask held only channel 13. Its firmware has to search all channels
+  (`esp_zb_set_channel_mask()` before it tries again).
+
 ## `POST /api/config/reporting` Contract
 
 Per-device reporting override is updated asynchronously via ingress queue.

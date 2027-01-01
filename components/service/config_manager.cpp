@@ -17,6 +17,7 @@ namespace {
 constexpr const char* kKeySchemaVersion = "cfg_schema_ver";
 constexpr const char* kKeyTimeoutMs = "cfg_cmd_tmo_ms";
 constexpr const char* kKeyMaxRetries = "cfg_cmd_retry";
+constexpr const char* kKeyZigbeeChannel = "cfg_zb_channel";  // absent until a channel is chosen
 // Schema 4 (DeviceId-keyed) reporting-profile count. Deliberately a new name
 // (not a reuse of the schema-3 count key) so the schema-repair heuristic
 // below can never mistake a schema-3 install for schema-4 data merely
@@ -93,6 +94,10 @@ bool is_valid_timeout_ms(uint32_t timeout_ms) noexcept {
 
 bool is_valid_max_retries(uint32_t retries) noexcept {
     return retries <= ConfigManager::kMaxCommandRetries;
+}
+
+bool is_valid_zigbee_channel(uint32_t channel) noexcept {
+    return channel >= ConfigManager::kMinZigbeeChannel && channel <= ConfigManager::kMaxZigbeeChannel;
 }
 
 bool is_valid_reporting_policy(const ConfigManager::ReportingPolicyDefault& policy) noexcept {
@@ -258,6 +263,10 @@ bool ConfigManager::save() noexcept {
     if (hal_nvs_set_u32(kKeyMaxRetries, static_cast<uint32_t>(max_command_retries_)) != HAL_NVS_STATUS_OK) {
         return false;
     }
+    if (zigbee_channel_ != 0U &&
+        hal_nvs_set_u32(kKeyZigbeeChannel, static_cast<uint32_t>(zigbee_channel_)) != HAL_NVS_STATUS_OK) {
+        return false;
+    }
     if (hal_nvs_set_u32(kKeySchemaVersion, kCurrentSchemaVersion) != HAL_NVS_STATUS_OK) {
         return false;
     }
@@ -322,6 +331,24 @@ bool ConfigManager::set_max_command_retries(uint8_t retries) noexcept {
 
 uint8_t ConfigManager::max_command_retries() const noexcept {
     return max_command_retries_;
+}
+
+bool ConfigManager::set_zigbee_channel(uint8_t channel) noexcept {
+    if (!is_valid_zigbee_channel(channel)) {
+        return false;
+    }
+
+    if (zigbee_channel_ == channel) {
+        return true;
+    }
+
+    zigbee_channel_ = channel;
+    dirty_ = true;
+    return true;
+}
+
+uint8_t ConfigManager::zigbee_channel() const noexcept {
+    return zigbee_channel_;
 }
 
 bool ConfigManager::profile_key_equal(const ReportingProfileKey& lhs, const ReportingProfileKey& rhs) noexcept {
@@ -700,6 +727,12 @@ void ConfigManager::load_current_values() noexcept {
     } else {
         max_command_retries_ = kDefaultMaxCommandRetries;
     }
+
+    uint32_t channel = 0U;
+    zigbee_channel_ =
+        hal_nvs_get_u32(kKeyZigbeeChannel, &channel) == HAL_NVS_STATUS_OK && is_valid_zigbee_channel(channel)
+            ? static_cast<uint8_t>(channel)
+            : 0U;
 }
 
 bool ConfigManager::save_reporting_profiles() noexcept {

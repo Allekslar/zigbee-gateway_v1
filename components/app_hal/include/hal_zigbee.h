@@ -121,6 +121,12 @@ typedef struct {
 hal_zigbee_status_t hal_zigbee_init(void);
 hal_zigbee_status_t hal_zigbee_set_primary_channel_mask(uint32_t channel_mask);
 hal_zigbee_status_t hal_zigbee_set_max_children(uint8_t max_children);
+enum { HAL_ZIGBEE_CHANNEL_MIN = 11, HAL_ZIGBEE_CHANNEL_MAX = 26 };
+// The channel the network uses, 0 while there is no network.
+uint8_t hal_zigbee_get_channel(void);
+// Tells the devices to move, then moves the gateway itself a few seconds later.
+// OK means the request was sent: hal_zigbee_get_channel() shows when it is done.
+hal_zigbee_status_t hal_zigbee_change_channel(uint8_t channel);
 hal_zigbee_status_t hal_zigbee_register_callbacks(const hal_zigbee_callbacks_t* callbacks, void* context);
 hal_zigbee_status_t hal_zigbee_send_on_off(uint32_t correlation_id, uint16_t short_addr, bool on);
 hal_zigbee_status_t hal_zigbee_send_tuya_dp(

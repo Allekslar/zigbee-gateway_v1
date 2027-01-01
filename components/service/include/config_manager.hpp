@@ -17,6 +17,8 @@ public:
     static constexpr uint32_t kDefaultCommandTimeoutMs = 5000;
     static constexpr uint8_t kDefaultMaxCommandRetries = 1;
     static constexpr uint8_t kMaxCommandRetries = 5;
+    static constexpr uint8_t kMinZigbeeChannel = 11;
+    static constexpr uint8_t kMaxZigbeeChannel = 26;
     static constexpr std::size_t kMaxReportingProfiles = 16;
     static constexpr std::size_t kReportingDeviceClassCount = 3;
 
@@ -85,6 +87,9 @@ public:
     uint32_t command_timeout_ms() const noexcept;
     bool set_max_command_retries(uint8_t retries) noexcept;
     uint8_t max_command_retries() const noexcept;
+    bool set_zigbee_channel(uint8_t channel) noexcept;
+    // 0: nobody chose a channel, the network stays where it is.
+    uint8_t zigbee_channel() const noexcept;
     bool set_reporting_profile(const ReportingProfile& profile) noexcept;
     bool clear_reporting_profile(const ReportingProfileKey& key) noexcept;
     bool get_reporting_profile(const ReportingProfileKey& key, ReportingProfile* out) const noexcept;
@@ -114,6 +119,7 @@ private:
     uint32_t schema_version_{kCurrentSchemaVersion};
     uint32_t command_timeout_ms_{kDefaultCommandTimeoutMs};
     uint8_t max_command_retries_{kDefaultMaxCommandRetries};
+    uint8_t zigbee_channel_{0};
     std::array<ReportingProfile, kMaxReportingProfiles> reporting_profiles_{};
     std::array<ReportingPolicyDefault, kReportingDeviceClassCount> reporting_policy_defaults_{};
     bool dirty_{false};

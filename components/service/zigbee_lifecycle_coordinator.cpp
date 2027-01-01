@@ -66,6 +66,7 @@ bool ZigbeeLifecycleCoordinator::request_join_window_open(
 
 void ZigbeeLifecycleCoordinator::process_join_window_policy(ServiceRuntime& runtime, uint32_t now_ms) noexcept {
     network_policy_manager_->process_zigbee_join_window_policy(runtime, now_ms);
+    network_policy_manager_->process_zigbee_channel(runtime, now_ms);
 }
 
 bool ZigbeeLifecycleCoordinator::handle_join_candidate(
@@ -206,6 +207,10 @@ void ZigbeeLifecycleCoordinator::maybe_auto_close_join_window_after_first_join(
 #ifndef ESP_PLATFORM
     (void)short_addr;
 #endif
+
+    if (network_policy_manager_->join_window_waits()) {
+        return;  // a known device that came back during a move, not the awaited one
+    }
 
     uint16_t join_window_seconds_left = 0U;
     if (!get_join_window_status(&join_window_seconds_left)) {
