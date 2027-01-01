@@ -28,6 +28,7 @@
 #include "ota_manager.hpp"
 #include "operation_result_store.hpp"
 #include "persistence_manager.hpp"
+#include "power_report_guard.hpp"
 #include "rcp_update_manager.hpp"
 #include "read_model_coordinator.hpp"
 #include "reporting_manager.hpp"
@@ -241,6 +242,7 @@ private:
     void forget_short_addr(uint16_t short_addr) noexcept;
     void note_device_heard(uint16_t short_addr) noexcept;
     void note_device_doubt(uint16_t short_addr) noexcept;
+    void note_power_confirmed(uint16_t short_addr, bool on) noexcept;
     ReportingManager::OccupancyPolicy occupancy_policy() const noexcept;
     std::size_t release_due_occupancy() noexcept;
     bool try_execute_tuya_on_off(const core::CoreEffect& effect, bool* routed) noexcept;
@@ -334,6 +336,7 @@ private:
     ZigbeeLifecycleCoordinator zigbee_lifecycle_coordinator_;
     DeviceSetupCoordinator device_setup_coordinator_{};
     DevicePresenceMonitor device_presence_monitor_{};
+    PowerReportGuard power_report_guard_{};
     DeviceDescriptorStore device_descriptor_store_{};
     DeviceNameStore device_name_store_{};
     DeviceLocatorRegistry device_locator_registry_{};

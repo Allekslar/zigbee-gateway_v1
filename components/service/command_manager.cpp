@@ -224,6 +224,8 @@ core::CoreError CommandManager::resolve_command_result(
         tracked->command.type == core::CoreCommandType::kSetDevicePower && !tracked->outdated) {
         mark_older_power_outdated(*tracked);
         // The device confirmed the command, so this is its state now.
+        // First the guard: a late report may come from another task at any time.
+        runtime.note_power_confirmed(tracked->command.device_short_addr, tracked->command.desired_power_on);
         core::CoreEvent state_event{};
         state_event.type = core::CoreEventType::kAttributeReported;
         state_event.device_id = runtime.resolve_device_id_for_short_addr(tracked->command.device_short_addr);

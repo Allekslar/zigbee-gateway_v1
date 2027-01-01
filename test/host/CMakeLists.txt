@@ -40,6 +40,7 @@ set(SERVICE_SOURCES
     ../../components/service/devices_api_snapshot_builder.cpp
     ../../components/service/device_manager.cpp
     ../../components/service/device_presence_monitor.cpp
+    ../../components/service/power_report_guard.cpp
     ../../components/service/device_setup_coordinator.cpp
     ../../components/service/effect_executor.cpp
     ../../components/service/read_model_coordinator.cpp
@@ -510,6 +511,11 @@ add_executable(test_service_zigbee_formation_retry test_service_zigbee_formation
 target_link_libraries(test_service_zigbee_formation_retry PRIVATE service_host)
 zg_apply_component_compile_policy(test_service_zigbee_formation_retry)
 add_test(NAME test_service_zigbee_formation_retry COMMAND test_service_zigbee_formation_retry)
+
+add_executable(test_service_late_power_report test_service_late_power_report.cpp)
+target_link_libraries(test_service_late_power_report PRIVATE service_host)
+zg_apply_component_compile_policy(test_service_late_power_report)
+add_test(NAME test_service_late_power_report COMMAND test_service_late_power_report)
 
 add_executable(test_service_zigbee_channel test_service_zigbee_channel.cpp)
 target_link_libraries(test_service_zigbee_channel PRIVATE service_host)

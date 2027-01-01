@@ -739,13 +739,14 @@ static void handle_attribute_report(const esp_zb_zcl_report_attr_message_t* mess
     const uint16_t short_addr = message->src_address.u.short_addr;
     ESP_LOGI(
         kTag,
-        "Report short_addr=0x%04x ep=%u cluster=0x%04x attr=0x%04x type=0x%02x size=%u",
+        "Report short_addr=0x%04x ep=%u cluster=0x%04x attr=0x%04x type=0x%02x size=%u first=0x%02x",
         (unsigned)short_addr,
         (unsigned)message->src_endpoint,
         (unsigned)message->cluster,
         (unsigned)message->attribute.id,
         (unsigned)message->attribute.data.type,
-        (unsigned)message->attribute.data.size);
+        (unsigned)message->attribute.data.size,
+        (unsigned)*(const uint8_t*)message->attribute.data.value);
     introduce_reporting_device(short_addr);
     const hal_zigbee_raw_attribute_report_t report = {
         .short_addr = short_addr,

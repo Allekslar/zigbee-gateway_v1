@@ -163,6 +163,10 @@ bool is_frequent_reading(const core::CoreEvent& event) noexcept {
            event.telemetry_kind != core::CoreTelemetryKind::kContactIasZoneStatus;
 }
 
+bool is_power_state(const ZigbeeRawAttributeReport& report) noexcept {
+    return report.cluster_id == 0x0006U && report.attribute_id == 0x0000U;
+}
+
 bool decode_raw_u32_le(const ZigbeeRawAttributeReport& report, uint32_t* out_value) noexcept {
     if (out_value == nullptr) {
         return false;
@@ -637,6 +641,10 @@ void ServiceRuntime::note_device_doubt(uint16_t short_addr) noexcept {
     device_presence_monitor_.note_doubt(short_addr, monotonic_now_ms());
 }
 
+void ServiceRuntime::note_power_confirmed(uint16_t short_addr, bool on) noexcept {
+    power_report_guard_.note_confirmed(short_addr, on, monotonic_now_ms());
+}
+
 void ServiceRuntime::post_zigbee_device_checked(uint16_t short_addr, bool answered, bool always_listens) noexcept {
     if (device_presence_monitor_.note_answer(short_addr, answered, always_listens)) {
         (void)zigbee_lifecycle_coordinator_.handle_device_back(*this, short_addr);
@@ -823,6 +831,12 @@ bool ServiceRuntime::post_zigbee_read_attribute_result(
         report.attribute_id = result.attribute_id;
         report.payload = result.value;
         report.payload_len = result.value_len;
+        uint32_t value = 0U;
+        if (is_power_state(report) && decode_raw_u32_le(report, &value) &&
+            !power_report_guard_.note_answer(correlation_id, value != 0U, monotonic_now_ms())) {
+            note_device_heard(report.short_addr);
+            return true;
+        }
         return post_zigbee_attribute_report_raw(report);
     }
 
@@ -1132,7 +1146,8 @@ bool ServiceRuntime::post_zigbee_attribute_report_raw(const ZigbeeRawAttributeRe
     event.attribute_id = report.attribute_id;
     event.value_u32 = decoded_u32;
     event.value_bool = (decoded_u32 != 0U);
-    return push_event(event);
+    return is_power_state(report) ? power_report_guard_.post_report(*this, event, report.endpoint, now_ms)
+                                  : push_event(event);
 }
 
 bool ServiceRuntime::post_remove_device(
@@ -1557,6 +1572,7 @@ bool ServiceRuntime::ensure_ota_worker_started() noexcept {
 void ServiceRuntime::forget_short_addr(uint16_t short_addr) noexcept {
     device_setup_coordinator_.cancel(short_addr);
     device_presence_monitor_.forget(short_addr);
+    power_report_guard_.forget(short_addr);
     (void)device_descriptor_store_.remove(short_addr);
     tuya_init_coordinator_.notify_device_removed(short_addr);
 }
@@ -1647,6 +1663,7 @@ void ServiceRuntime::apply_managers(const core::CoreEvent& event) noexcept {
             if (old_short_addr != event.device_short_addr) {
                 // What is known there is about the device that had this address before.
                 (void)device_descriptor_store_.remove(event.device_short_addr);
+                power_report_guard_.forget(event.device_short_addr);
             }
             const core::DeviceId present_owner = resolve_device_id_for_short_addr(old_short_addr);
             const bool taken_over = present_owner.valid() && !(present_owner == event.device_id);
@@ -1876,6 +1893,7 @@ std::size_t ServiceRuntime::tick(uint32_t now_ms) noexcept {
     zigbee_lifecycle_coordinator_.look_for_saved_devices(*this, now_ms);
     device_setup_coordinator_.tick(*this, now_ms);
     device_presence_monitor_.tick(*this, now_ms);
+    power_report_guard_.tick(*this, now_ms);
     state_persistence_coordinator_.tick(now_ms);
     std::size_t queued = command_manager_.process_timeouts(*this, now_ms);
 
