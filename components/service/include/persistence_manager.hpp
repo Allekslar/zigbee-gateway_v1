@@ -9,6 +9,7 @@
 
 #include "config_manager.hpp"
 #include "runtime_lock.hpp"
+#include "service_runtime_api.hpp"
 
 namespace service {
 
@@ -19,13 +20,7 @@ public:
     static constexpr std::size_t kNvsWriteQueueCapacity = 16;
     static constexpr std::size_t kConfigWriteQueueCapacity = 8;
 
-    bool post_config_write(
-        ServiceRuntime& runtime,
-        uint32_t request_id,
-        bool set_timeout_ms,
-        uint32_t timeout_ms,
-        bool set_max_retries,
-        uint8_t max_retries) noexcept;
+    bool post_config_write(ServiceRuntime& runtime, const ConfigWriteRequest& request) noexcept;
     bool post_reporting_profile_write(ServiceRuntime& runtime, const ConfigManager::ReportingProfile& profile) noexcept;
     void on_nvs_u32_written(ServiceRuntime& runtime, const char* key, uint32_t value) noexcept;
 
@@ -40,22 +35,14 @@ private:
         uint32_t value{0};
     };
 
-    struct ConfigWriteNotification {
-        uint32_t request_id{0};
-        bool set_timeout_ms{false};
-        uint32_t timeout_ms{0};
-        bool set_max_retries{false};
-        uint8_t max_retries{0};
-    };
-
     struct ReportingProfileWriteNotification {
         ConfigManager::ReportingProfile profile{};
     };
 
     bool queue_nvs_write(const NvsWriteNotification& notification) noexcept;
     bool pop_nvs_write(NvsWriteNotification* out) noexcept;
-    bool queue_config_write(const ConfigWriteNotification& notification) noexcept;
-    bool pop_config_write(ConfigWriteNotification* out) noexcept;
+    bool queue_config_write(const ConfigWriteRequest& notification) noexcept;
+    bool pop_config_write(ConfigWriteRequest* out) noexcept;
     bool queue_reporting_profile_write(const ReportingProfileWriteNotification& notification) noexcept;
     bool pop_reporting_profile_write(ReportingProfileWriteNotification* out) noexcept;
 
@@ -66,7 +53,7 @@ private:
     std::size_t nvs_write_tail_{0};
     std::size_t nvs_write_count_{0};
 
-    std::array<ConfigWriteNotification, kConfigWriteQueueCapacity> config_write_queue_{};
+    std::array<ConfigWriteRequest, kConfigWriteQueueCapacity> config_write_queue_{};
     std::size_t config_write_head_{0};
     std::size_t config_write_tail_{0};
     std::size_t config_write_count_{0};

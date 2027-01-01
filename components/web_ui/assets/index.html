@@ -224,6 +224,17 @@
             </div>
             <button id="config-submit" type="submit" data-t="save"></button>
           </form>
+          <form id="channel-form" class="card" novalidate>
+            <h2 data-t="zigbeeChannel"></h2>
+            <p id="channel-now"></p>
+            <p class="note" data-t="channelHint"></p>
+            <p id="channel-note" class="form-note" role="status"></p>
+            <div class="field">
+              <label for="channel-select" data-t="channelNew"></label>
+              <select id="channel-select"></select>
+            </div>
+            <button id="channel-submit" type="submit" data-t="channelMove"></button>
+          </form>
           <details class="card">
             <summary data-t="technicalDetails"></summary>
           <dl class="facts">

@@ -33,7 +33,7 @@ bool PersistenceManager::pop_nvs_write(NvsWriteNotification* out) noexcept {
     return true;
 }
 
-bool PersistenceManager::queue_config_write(const ConfigWriteNotification& notification) noexcept {
+bool PersistenceManager::queue_config_write(const ConfigWriteRequest& notification) noexcept {
     RuntimeLockGuard guard(queue_lock_);
     if (config_write_count_ >= kConfigWriteQueueCapacity) {
         return false;
@@ -45,7 +45,7 @@ bool PersistenceManager::queue_config_write(const ConfigWriteNotification& notif
     return true;
 }
 
-bool PersistenceManager::pop_config_write(ConfigWriteNotification* out) noexcept {
+bool PersistenceManager::pop_config_write(ConfigWriteRequest* out) noexcept {
     RuntimeLockGuard guard(queue_lock_);
     if (out == nullptr || config_write_count_ == 0) {
         return false;
@@ -81,25 +81,12 @@ bool PersistenceManager::pop_reporting_profile_write(ReportingProfileWriteNotifi
     return true;
 }
 
-bool PersistenceManager::post_config_write(
-    ServiceRuntime& runtime,
-    uint32_t request_id,
-    bool set_timeout_ms,
-    uint32_t timeout_ms,
-    bool set_max_retries,
-    uint8_t max_retries) noexcept {
-    if (!set_timeout_ms && !set_max_retries) {
+bool PersistenceManager::post_config_write(ServiceRuntime& runtime, const ConfigWriteRequest& request) noexcept {
+    if (!request.set_timeout_ms && !request.set_max_retries && !request.set_zigbee_channel) {
         return false;
     }
 
-    ConfigWriteNotification notification{};
-    notification.request_id = request_id;
-    notification.set_timeout_ms = set_timeout_ms;
-    notification.timeout_ms = timeout_ms;
-    notification.set_max_retries = set_max_retries;
-    notification.max_retries = max_retries;
-
-    if (!queue_config_write(notification)) {
+    if (!queue_config_write(request)) {
         (void)runtime.dropped_ingress_events_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -148,7 +135,7 @@ bool PersistenceManager::drain_nvs_writes(ServiceRuntime& runtime) noexcept {
 
 bool PersistenceManager::drain_config_writes(ServiceRuntime& runtime) noexcept {
     bool drained = false;
-    ConfigWriteNotification notification{};
+    ConfigWriteRequest notification{};
 
     while (pop_config_write(&notification)) {
         drained = true;
@@ -162,12 +149,19 @@ bool PersistenceManager::drain_config_writes(ServiceRuntime& runtime) noexcept {
             changed = runtime.config_manager_.set_max_command_retries(notification.max_retries) || changed;
         }
 
+        if (notification.set_zigbee_channel) {
+            changed = runtime.config_manager_.set_zigbee_channel(notification.zigbee_channel) || changed;
+        }
+
         if (changed) {
             (void)runtime.config_manager_.save();
         } else {
             (void)runtime.stats_.dropped_events.fetch_add(1, std::memory_order_relaxed);
         }
 
+        runtime.config_zigbee_channel_cache_.store(
+            runtime.config_manager_.zigbee_channel(),
+            std::memory_order_relaxed);
         runtime.config_timeout_ms_cache_.store(
             runtime.config_manager_.command_timeout_ms(),
             std::memory_order_relaxed);

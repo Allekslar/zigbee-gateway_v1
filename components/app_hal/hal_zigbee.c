@@ -31,6 +31,12 @@ void hal_zigbee_notify_device_endpoint(
 #ifndef ESP_PLATFORM
 #include "hal_zigbee_test.h"
 static bool s_mock_network_formed = true;
+static uint32_t s_mock_primary_channel_mask = 0U;
+static uint8_t s_mock_channel = 13U;
+static uint8_t s_mock_requested_channel = 0U;
+static unsigned s_mock_channel_changes = 0U;
+static uint16_t s_mock_join_window_seconds = 0U;
+static unsigned s_mock_open_requests = 0U;
 static bool s_mock_next_formation_status_once_armed = false;
 static unsigned s_mock_init_failures = 0U;
 static hal_zigbee_status_t s_mock_next_formation_status_once = HAL_ZIGBEE_STATUS_OK;
@@ -80,6 +86,14 @@ static int64_t s_explicit_permit_join_deadline_us = 0;
 static bool s_implicit_permit_join_close_scheduled = false;
 static portMUX_TYPE s_join_state_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t s_primary_channel_mask = (1UL << 13);
+static volatile uint8_t s_channel = 0U;  // written in the Zigbee task only
+// Time for the devices to hear the broadcast on the old channel.
+static const uint32_t kOwnChannelChangeDelayMs = 3000U;
+// The stack takes a while to apply it: look every second, for less time than
+// the service waits before it asks again.
+static const uint32_t kChannelCheckPeriodMs = 1000U;
+static const uint8_t kChannelCheckMax = 20U;
+static uint8_t s_channel_checks = 0U;
 static uint8_t s_max_children = 16U;
 static const uint8_t kGatewayEndpoint = 1U;
 static const uint8_t kDefaultOnOffEndpoint = 1U;
@@ -1294,7 +1308,7 @@ hal_zigbee_status_t hal_zigbee_set_primary_channel_mask(uint32_t channel_mask) {
     return HAL_ZIGBEE_STATUS_NOT_LINKED;
 #endif
 #else
-    (void)channel_mask;
+    s_mock_primary_channel_mask = channel_mask;
     return HAL_ZIGBEE_STATUS_OK;
 #endif
 }
@@ -1936,6 +1950,7 @@ hal_zigbee_status_t hal_zigbee_open_network(uint16_t duration_seconds) {
     // TEMP MOCK PATH (!ESP_PLATFORM):
     // Host-only behavior for tests; emulate success for join-window request.
     (void)duration_seconds;
+    ++s_mock_open_requests;
     return HAL_ZIGBEE_STATUS_OK;
 #endif
 }
@@ -2071,8 +2086,8 @@ hal_zigbee_status_t hal_zigbee_get_join_window_status(bool* open, uint16_t* seco
     return HAL_ZIGBEE_STATUS_ERR;
 #endif
 #else
-    *open = false;
-    *seconds_left = 0U;
+    *open = s_mock_join_window_seconds > 0U;
+    *seconds_left = s_mock_join_window_seconds;
     return HAL_ZIGBEE_STATUS_OK;
 #endif
 }
@@ -2252,6 +2267,109 @@ bool hal_zigbee_is_network_formed(void) {
 #endif
 }
 
+uint8_t hal_zigbee_get_channel(void) {
+#ifdef ESP_PLATFORM
+#if HAL_ZIGBEE_HAS_ESP_ZB_SDK
+    return s_network_formed ? s_channel : 0U;
+#else
+    return 0U;
+#endif
+#else
+    return s_mock_network_formed ? s_mock_channel : 0U;
+#endif
+}
+
+#ifdef ESP_PLATFORM
+#if HAL_ZIGBEE_HAS_ESP_ZB_SDK
+static void channel_request_done(const esp_zb_zdo_mgmt_update_notify_t* notify, void* user_ctx) {
+    (void)notify;  // no device answers a request to change the channel
+    (void)user_ctx;
+}
+
+static void request_channel_change(uint16_t dst_addr, uint8_t channel) {
+    esp_zb_zdo_mgmt_nwk_update_req_param_t request = {
+        .scan_channels = 1UL << channel,
+        .scan_duration = 0xFEU,  // change the channel
+        .dst_addr = dst_addr,
+    };
+    esp_zb_zdo_mgmt_nwk_update_req(&request, channel_request_done, NULL);
+}
+
+static void check_channel_alarm(uint8_t wanted_channel) {
+    s_channel = esp_zb_get_current_channel();
+    ++s_channel_checks;
+    if (s_channel == wanted_channel) {
+        ESP_LOGI(
+            kTag, "Zigbee network moved to channel %u, checks=%u", (unsigned)s_channel, (unsigned)s_channel_checks);
+    } else if (s_channel_checks < kChannelCheckMax) {
+        esp_zb_scheduler_alarm(check_channel_alarm, wanted_channel, kChannelCheckPeriodMs);
+    } else {
+        ESP_LOGW(kTag, "Zigbee network is still on channel %u, wanted %u", (unsigned)s_channel, (unsigned)wanted_channel);
+    }
+}
+
+// The stack does not apply its own broadcast, so the gateway asks itself as well.
+static void change_own_channel_alarm(uint8_t channel) {
+    request_channel_change(esp_zb_get_short_address(), channel);
+    s_channel_checks = 0U;
+    esp_zb_scheduler_alarm(check_channel_alarm, channel, kChannelCheckPeriodMs);
+}
+#endif
+#else
+void hal_zigbee_simulate_channel(uint8_t channel) {
+    s_mock_channel = channel;
+}
+
+unsigned hal_zigbee_test_channel_changes(uint8_t* last_channel_out) {
+    if (last_channel_out != NULL) {
+        *last_channel_out = s_mock_requested_channel;
+    }
+    return s_mock_channel_changes;
+}
+
+void hal_zigbee_simulate_join_window(uint16_t seconds_left) {
+    s_mock_join_window_seconds = seconds_left;
+}
+
+unsigned hal_zigbee_test_open_requests(void) {
+    return s_mock_open_requests;
+}
+
+uint32_t hal_zigbee_test_primary_channel_mask(void) {
+    return s_mock_primary_channel_mask;
+}
+#endif
+
+hal_zigbee_status_t hal_zigbee_change_channel(uint8_t channel) {
+    if (channel < HAL_ZIGBEE_CHANNEL_MIN || channel > HAL_ZIGBEE_CHANNEL_MAX) {
+        return HAL_ZIGBEE_STATUS_INVALID_ARG;
+    }
+#ifdef ESP_PLATFORM
+#if HAL_ZIGBEE_HAS_ESP_ZB_SDK
+    if (!s_network_formed) {
+        return HAL_ZIGBEE_STATUS_NETWORK_NOT_FORMED;
+    }
+    if (!esp_zb_lock_acquire(pdMS_TO_TICKS(200))) {
+        return HAL_ZIGBEE_STATUS_ERR;
+    }
+    ESP_LOGI(kTag, "Zigbee network moves from channel %u to %u", (unsigned)s_channel, (unsigned)channel);
+    request_channel_change(0xFFFDU, channel);  // all devices that always listen
+    esp_zb_scheduler_alarm(change_own_channel_alarm, channel, kOwnChannelChangeDelayMs);
+    esp_zb_lock_release();
+    return HAL_ZIGBEE_STATUS_OK;
+#else
+    return HAL_ZIGBEE_STATUS_NOT_LINKED;
+#endif
+#else
+    if (!s_mock_network_formed) {
+        return HAL_ZIGBEE_STATUS_NETWORK_NOT_FORMED;
+    }
+    s_mock_requested_channel = channel;
+    ++s_mock_channel_changes;
+    return HAL_ZIGBEE_STATUS_OK;
+#endif
+}
+
 void hal_zigbee_poll(void) {
 #ifdef ESP_PLATFORM
 #if HAL_ZIGBEE_HAS_ESP_ZB_SDK
@@ -2319,13 +2437,15 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t* signal_s) {
                 s_network_formed = false;
                 ESP_LOGI(kTag, "Factory-new coordinator, waiting for service to request network formation");
             } else {
+                s_channel = esp_zb_get_current_channel();
                 s_network_formed = true;
-                ESP_LOGI(kTag, "Coordinator restored existing Zigbee network");
+                ESP_LOGI(kTag, "Coordinator restored existing Zigbee network, channel=%u", (unsigned)s_channel);
             }
             return;
         }
         case ESP_ZB_BDB_SIGNAL_FORMATION: {
             if (status == ESP_OK) {
+                s_channel = esp_zb_get_current_channel();
                 s_network_formed = true;
                 ESP_LOGI(
                     kTag,

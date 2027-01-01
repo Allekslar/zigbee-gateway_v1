@@ -86,6 +86,8 @@ struct ConfigWriteRequest {
     uint32_t timeout_ms{0};
     bool set_max_retries{false};
     uint8_t max_retries{0};
+    bool set_zigbee_channel{false};
+    uint8_t zigbee_channel{0};
 };
 
 struct ConfigResult {
@@ -129,6 +131,8 @@ struct ConfigApiSnapshot {
     uint32_t command_timeout_ms{5000};
     uint8_t max_command_retries{1};
     uint32_t autoconnect_failures{0};
+    uint8_t zigbee_channel{0};         // in use now, 0 while there is no network
+    uint8_t zigbee_channel_chosen{0};  // 0: nobody chose one
 };
 
 using BootAutoconnectResult = ConnectivityAutoconnectResult;

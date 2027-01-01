@@ -260,6 +260,20 @@
     retriesInvalid: ["Повторних спроб може бути від 0 до 5.", "The number of retries must be from 0 to 5."],
     saved: ["Збережено.", "Saved."],
     saveFailed: ["Не вдалося зберегти: {reason}", "Could not save: {reason}"],
+    zigbeeChannel: ["Канал Zigbee", "Zigbee channel"],
+    channelNow: ["Зараз мережа на каналі {channel}.", "The network is on channel {channel} now."],
+    channelMoving: [
+      "Мережа переходить з каналу {channel} на {next}. Поки додаються пристрої, перехід чекає, а після невдачі повторюється.",
+      "The network is moving from channel {channel} to {next}. The move waits while devices are being added and is repeated if it fails.",
+    ],
+    channelNone: ["Мережі Zigbee ще немає.", "There is no Zigbee network yet."],
+    channelHint: [
+      "Міняйте канал, якщо поруч працює ще один шлюз Zigbee або пристрої часто зникають. Під час переходу пристрої можуть зникнути на кілька хвилин, на батарейках – довше. Деякі зникають пізніше, коли в них вимкнуть живлення, бо шукають шлюз на старому каналі. Якщо пристрій не повернеться, додайте його знову.",
+      "Change the channel if another Zigbee gateway is nearby or devices often disappear. During the move devices may be gone for a few minutes, battery devices for longer. Some disappear later, when their power is switched off, because they look for the gateway on the old channel. If a device does not come back, add it again.",
+    ],
+    channelNew: ["Новий канал", "New channel"],
+    channelMove: ["Змінити канал", "Change the channel"],
+    channelSame: ["Цей канал уже вибрано.", "This channel is already chosen."],
     technicalDetails: ["Технічні подробиці", "Technical details"],
     lastCommand: ["Остання команда", "Last command"],
     command0: ["Ще не було", "None yet"],
@@ -1440,7 +1454,63 @@
       byId("config-timeout").value = String(withDefault(configData.command_timeout_ms, ""));
       byId("config-retries").value = String(withDefault(configData.max_command_retries, ""));
     }
+    renderChannel();
     renderTechnical();
+  }
+
+  // --- Zigbee channel
+
+  let channelEdited = false;
+  let channelSending = false;
+  const channelIsMoving = () =>
+    Boolean(configData && configData.zigbee_channel_chosen) && configData.zigbee_channel !== configData.zigbee_channel_chosen;
+
+  function renderChannel() {
+    const now = Number(withDefault(configData && configData.zigbee_channel, 0));
+    const chosen = Number(withDefault(configData && configData.zigbee_channel_chosen, 0));
+    const select = byId("channel-select");
+    if (!select.options.length) {
+      for (let channel = 11; channel <= 26; channel += 1) {
+        select.append(new Option(String(channel), String(channel)));
+      }
+    }
+    if (configData && !channelEdited) {
+      select.value = String(chosen || now || 13);
+    }
+    byId("channel-submit").disabled = !configData || channelSending;
+    const key = !now ? "channelNone" : channelIsMoving() ? "channelMoving" : "channelNow";
+    setText(byId("channel-now"), configData ? text(key, { channel: now, next: chosen }) : "");
+  }
+
+  async function submitChannel(event) {
+    event.preventDefault();
+    const note = byId("channel-note");
+    const channel = Number(byId("channel-select").value);
+    if (!configData) {
+      return;
+    }
+    if (channel === (configData.zigbee_channel_chosen || configData.zigbee_channel)) {
+      setNote(note, "channelSame", false);
+      return;
+    }
+    channelSending = true;
+    renderChannel();
+    try {
+      await requestJson("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ zigbee_channel: channel }),
+      });
+      setNote(note, "saved", false);
+      configData = Object.assign({}, configData, { zigbee_channel_chosen: channel });
+      channelEdited = false;
+      renderConfig();
+    } catch (error) {
+      setNote(note, "saveFailed", true, { reason: reason(error) });
+    } finally {
+      channelSending = false;
+      renderChannel();
+    }
   }
 
   function renderTechnical() {
@@ -1734,6 +1804,7 @@
       }
       pollCount += 1;
       loadDevices()
+        .then(() => (shownPage === "settings" && (channelIsMoving() || pollCount % 3 === 0) ? loadConfig() : undefined))
         .then(function () {
           if (otaIsActive() && !otaSubmitInFlight) {
             return loadOta(); // started before this page was opened
@@ -1811,6 +1882,11 @@
   bind(byId("config-form"), "input", function () {
     configEdited = true;
     setNote(byId("config-note"), "", false);
+  });
+  bind(byId("channel-form"), "submit", submitChannel);
+  bind(byId("channel-select"), "change", function () {
+    channelEdited = true;
+    setNote(byId("channel-note"), "", false);
   });
   bind(byId("ota-form"), "submit", submitOta);
   bind(byId("ota-manifest"), "change", renderOta);

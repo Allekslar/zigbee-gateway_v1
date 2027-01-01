@@ -61,6 +61,7 @@ void test_erase_namespace_erases_all_exact_keys() {
 // exact key patterns but deliberately skips prefix ones.
 void test_erase_namespace_skips_prefix_patterns() {
     assert(hal_nvs_set_u32("cfg_cmd_tmo_ms", 5000U) == HAL_NVS_STATUS_OK);
+    assert(hal_nvs_set_u32("cfg_zb_channel", 25U) == HAL_NVS_STATUS_OK);
     assert(hal_nvs_set_u32("rptp_d00", 0xAAU) == HAL_NVS_STATUS_OK);
 
     const NamespaceEraseResult result = service::erase_namespace(NvsNamespaceId::kZigbeeNetworkDeviceReporting);
@@ -68,6 +69,7 @@ void test_erase_namespace_skips_prefix_patterns() {
 
     uint32_t readback = 0U;
     assert(hal_nvs_get_u32("cfg_cmd_tmo_ms", &readback) == HAL_NVS_STATUS_NOT_FOUND);
+    assert(hal_nvs_get_u32("cfg_zb_channel", &readback) == HAL_NVS_STATUS_NOT_FOUND);
     // The prefix-pattern key is untouched by erase_namespace() itself --
     // erase_namespace_key_range() is required to clear it, exercised
     // below.

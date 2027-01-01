@@ -102,7 +102,7 @@ enum class ResetJournalState : uint8_t {
     kCommissioningReady = 3,
 };
 
-inline constexpr std::size_t kMaxKeyPatternsPerNamespace = 10;
+inline constexpr std::size_t kMaxKeyPatternsPerNamespace = 11;
 
 // A single known/reserved NVS key name this namespace owns. `is_prefix`
 // covers config_manager.cpp's dynamically-built per-reporting-profile keys

@@ -27,7 +27,7 @@ constexpr const char* kTag = LOG_TAG_SERVICE_RUNTIME;
 #define CM_LOGW(...) ((void)0)
 #endif
 
-constexpr uint32_t kServiceZigbeePrimaryChannelMask = (1UL << 13);
+constexpr uint8_t kDefaultZigbeeChannel = 13;  // for a new network, if nobody chose another
 constexpr uint8_t kServiceZigbeeMaxChildren = 16U;
 // Retries never stop: the router may come back hours after the gateway did.
 constexpr uint32_t kAutoconnectDelayMaxMs = 60000U;
@@ -270,8 +270,9 @@ bool ConnectivityManager::start_zigbee(ServiceRuntime& runtime) noexcept {
         return false;
     }
 
-    const hal_zigbee_status_t channel_status =
-        hal_zigbee_set_primary_channel_mask(kServiceZigbeePrimaryChannelMask);
+    const uint8_t chosen_channel = runtime.config_manager_.zigbee_channel();
+    const hal_zigbee_status_t channel_status = hal_zigbee_set_primary_channel_mask(
+        1UL << (chosen_channel != 0U ? chosen_channel : kDefaultZigbeeChannel));
     if (channel_status != HAL_ZIGBEE_STATUS_OK) {
         CM_LOGW(
             "Failed to apply Zigbee primary channel policy from service runtime (status=%d)",

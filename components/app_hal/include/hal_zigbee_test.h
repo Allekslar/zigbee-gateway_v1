@@ -103,6 +103,12 @@ void hal_zigbee_simulate_reporting_config_result(
     uint16_t short_addr,
     hal_zigbee_result_t result);
 void hal_zigbee_simulate_network_formed(bool formed);
+void hal_zigbee_simulate_channel(uint8_t channel);
+// How many times hal_zigbee_change_channel() was called, and with which channel last.
+unsigned hal_zigbee_test_channel_changes(uint8_t* last_channel_out);
+uint32_t hal_zigbee_test_primary_channel_mask(void);
+void hal_zigbee_simulate_join_window(uint16_t seconds_left);
+unsigned hal_zigbee_test_open_requests(void);  // successful calls to hal_zigbee_open_network()
 void hal_zigbee_simulate_start_network_formation_status_once(hal_zigbee_status_t status);
 // The board cannot send Tuya data points yet.
 void hal_zigbee_simulate_tuya_dp_failure(bool fail);

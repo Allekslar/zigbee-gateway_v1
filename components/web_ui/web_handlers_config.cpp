@@ -31,16 +31,19 @@ esp_err_t config_get_handler(httpd_req_t* req) {
         return send_json_error(req, "500 Internal Server Error", "snapshot_unavailable");
     }
 
-    char response[224]{};
+    char response[320]{};
     const int written = std::snprintf(
         response,
         sizeof(response),
-        "{\"revision\":%" PRIu32 ",\"last_command_status\":%u,\"command_timeout_ms\":%" PRIu32 ",\"max_command_retries\":%u,\"autoconnect_failures\":%" PRIu32 "}",
+        "{\"revision\":%" PRIu32 ",\"last_command_status\":%u,\"command_timeout_ms\":%" PRIu32 ",\"max_command_retries\":%u,\"autoconnect_failures\":%" PRIu32
+        ",\"zigbee_channel\":%u,\"zigbee_channel_chosen\":%u}",
         snapshot.revision,
         static_cast<unsigned>(snapshot.last_command_status),
         snapshot.command_timeout_ms,
         static_cast<unsigned>(snapshot.max_command_retries),
-        snapshot.autoconnect_failures);
+        snapshot.autoconnect_failures,
+        static_cast<unsigned>(snapshot.zigbee_channel),
+        static_cast<unsigned>(snapshot.zigbee_channel_chosen));
     if (written <= 0 || written >= static_cast<int>(sizeof(response))) {
         return ESP_FAIL;
     }
@@ -79,7 +82,16 @@ esp_err_t config_post_handler(httpd_req_t* req) {
         request.max_retries = static_cast<uint8_t>(max_retries_raw);
     }
 
-    if (!request.set_timeout_ms && !request.set_max_retries) {
+    uint32_t channel = 0U;
+    if (find_json_u32_field(body, "zigbee_channel", &channel)) {
+        if (channel < service::ConfigManager::kMinZigbeeChannel || channel > service::ConfigManager::kMaxZigbeeChannel) {
+            return send_json_error(req, "400 Bad Request", "invalid_zigbee_channel");
+        }
+        request.set_zigbee_channel = true;
+        request.zigbee_channel = static_cast<uint8_t>(channel);
+    }
+
+    if (!request.set_timeout_ms && !request.set_max_retries && !request.set_zigbee_channel) {
         return send_json_error(req, "400 Bad Request", "empty_update");
     }
 

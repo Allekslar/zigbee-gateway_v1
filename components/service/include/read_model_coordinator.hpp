@@ -47,6 +47,8 @@ public:
         uint32_t command_timeout_ms{5000};
         uint8_t max_command_retries{1};
         uint32_t autoconnect_failures{0};
+        uint8_t zigbee_channel{0};
+        uint8_t zigbee_channel_chosen{0};
     };
 
     ReadModelCoordinator(core::CoreRegistry& registry, const MatterEndpointRegistry& matter_endpoint_registry) noexcept;
@@ -92,6 +94,8 @@ private:
         std::atomic<uint32_t> command_timeout_ms{5000};
         std::atomic<uint32_t> max_command_retries{1};
         std::atomic<uint32_t> autoconnect_failures{0};
+        std::atomic<uint32_t> zigbee_channel{0};
+        std::atomic<uint32_t> zigbee_channel_chosen{0};
     };
 
     BridgeSnapshotBuilder bridge_snapshot_builder_;

@@ -247,6 +247,7 @@ private:
     void maybe_start_tuya_init(uint16_t short_addr) noexcept;
     bool try_route_tuya_init_result(const core::CoreCommandResult& result) noexcept;
     void note_dropped_event() noexcept;
+    void set_zigbee_channel_cache(uint8_t channel) noexcept;
     bool persist_current_core_state() noexcept;
     bool restore_persisted_core_state() noexcept;
     std::size_t process_pending_sta_connect(uint32_t now_ms) noexcept;
@@ -341,6 +342,8 @@ private:
 
     std::atomic<uint32_t> config_timeout_ms_cache_{5000};
     std::atomic<uint32_t> config_max_retries_cache_{1};
+    std::atomic<uint8_t> config_zigbee_channel_cache_{0};
+    std::atomic<uint8_t> zigbee_channel_cache_{0};
     std::atomic<uint32_t> dropped_ingress_events_{0};
 
     RuntimeStatsStorage stats_{};

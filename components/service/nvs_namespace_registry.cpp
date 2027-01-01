@@ -10,7 +10,7 @@ namespace service {
 namespace {
 
 // Aggregate-initializes a fixed key_patterns array from a short brace list,
-// avoiding hand-padding every entry's std::array<NvsKeyPattern, 10> out to
+// avoiding hand-padding every entry's std::array<NvsKeyPattern, 11> out to
 // full width at every call site below.
 template <std::size_t N>
 constexpr std::array<NvsKeyPattern, kMaxKeyPatternsPerNamespace> make_key_patterns(
@@ -163,15 +163,16 @@ const std::array<NvsNamespaceEntry, kNvsNamespaceCount> kRegistry = {{
     {
         NvsNamespaceId::kZigbeeNetworkDeviceReporting,
         "zigbee_gateway",
-        "Zigbee command timeout/retry config, schema version and per-device reporting profiles -- "
+        "Zigbee command timeout/retry and channel config, schema version and per-device reporting profiles -- "
         "config_manager.cpp. FD-21 'Zigbee network keys/pairings, device/descriptor/reporting state'.",
         NvsResetClassification::kEraseOnFactoryReset,
         /*encryption_required=*/false,
         /*implemented_today=*/true,
-        make_key_patterns<10>({
+        make_key_patterns<11>({
             {"cfg_schema_ver", false},
             {"cfg_cmd_tmo_ms", false},
             {"cfg_cmd_retry", false},
+            {"cfg_zb_channel", false},
             {"cfg_rpt_cnt2", false},
             {"cfg_rpt_cnt", false},     // legacy schema v3 profile-count key
             {"cfg_rpt_count", false},   // legacy schema v2 profile-count key
@@ -180,7 +181,7 @@ const std::array<NvsNamespaceEntry, kNvsNamespaceCount> kRegistry = {{
             {"rptp_", true},            // schema v4 per-profile keys: rptp_d/c/i/r + legacy rptp_k
             {"cfg_rpt_", true},         // schema v2/v3 per-profile keys: cfg_rpt_k00..
         }),
-        10,
+        11,
     },
     {
         NvsNamespaceId::kMatterEndpointState,
